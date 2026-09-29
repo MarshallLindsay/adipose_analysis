@@ -1,0 +1,7 @@
+ipython
+numpy
+matplotlib
+jupyterlab
+seaborn
+pandas
+tqdm
