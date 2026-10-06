@@ -1,0 +1,445 @@
+"""PySide6 browser for one CZI folder, its metadata, and its layer-0 chunks."""
+
+import os
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QBrush, QColor, QImage, QPen, QPixmap
+from PySide6.QtWidgets import (
+    QApplication,
+    QFileDialog,
+    QGraphicsScene,
+    QGraphicsView,
+    QHBoxLayout,
+    QLabel,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QSplitter,
+    QVBoxLayout,
+    QWidget,
+)
+
+from gui.clicks import (
+    clicks_for_chunk,
+    clicks_path,
+    index_of_click_at,
+    load_clicks,
+    record_click,
+    save_clicks,
+)
+from utils import (
+    _pixel_type_for_plane,
+    create_directories_for_results,
+    default_czi_plane,
+    get_and_save_metadata,
+    image_for_display,
+    inspect_input_data_directory,
+    is_background_image,
+    next_content_index,
+    plan_czi_chunks,
+    read_czi_region,
+)
+
+
+DIVISION = "stride"
+DOT_RADIUS = 8
+
+
+class ChunkView(QGraphicsView):
+    """A fitted chunk image. Clicks are reported in that image's pixel space."""
+
+    clicked = Signal(float, float)
+    remove_clicked = Signal(float, float)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setScene(QGraphicsScene(self))
+        self._pixmap_item = None
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setBackgroundBrush(QBrush(QColor(30, 30, 30)))
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
+
+    def show_array(self, array) -> None:
+        image = qimage_from_array(array)
+        self.scene().clear()
+        self._pixmap_item = self.scene().addPixmap(QPixmap.fromImage(image))
+        self._lock_scene_to_image()
+        self._fit()
+
+    def clear_image(self) -> None:
+        self.scene().clear()
+        self._pixmap_item = None
+
+    def add_dot(self, chunk_x: int, chunk_y: int) -> None:
+        """Draw a dot on the registered pixel. The underlying image is unchanged."""
+        if self._pixmap_item is None:
+            return
+        self._place_dot(chunk_x, chunk_y)
+        self._lock_scene_to_image()
+
+    def set_dots(self, points) -> None:
+        """Replace every dot. The underlying image is unchanged."""
+        if self._pixmap_item is None:
+            return
+        for item in list(self.scene().items()):
+            if item is not self._pixmap_item:
+                self.scene().removeItem(item)
+        for chunk_x, chunk_y in points:
+            self._place_dot(chunk_x, chunk_y)
+        self._lock_scene_to_image()
+
+    def _place_dot(self, chunk_x: int, chunk_y: int) -> None:
+        center_x = chunk_x + 0.5
+        center_y = chunk_y + 0.5
+        color = QColor(220, 30, 30)
+        self.scene().addEllipse(
+            center_x - DOT_RADIUS,
+            center_y - DOT_RADIUS,
+            DOT_RADIUS * 2,
+            DOT_RADIUS * 2,
+            QPen(color),
+            QBrush(color),
+        )
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._fit()
+
+    def mousePressEvent(self, event) -> None:
+        button = event.button()
+        if self._pixmap_item is not None and button in (
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.RightButton,
+        ):
+            scene_pos = self.mapToScene(event.position().toPoint())
+            local = self._pixmap_item.mapFromScene(scene_pos)
+            if button == Qt.MouseButton.LeftButton:
+                self.clicked.emit(local.x(), local.y())
+            else:
+                self.remove_clicked.emit(local.x(), local.y())
+        super().mousePressEvent(event)
+
+    def _lock_scene_to_image(self) -> None:
+        self.scene().setSceneRect(self._pixmap_item.boundingRect())
+
+    def _fit(self) -> None:
+        if self._pixmap_item is not None and self.width() > 0 and self.height() > 0:
+            self.fitInView(self._pixmap_item, Qt.AspectRatioMode.KeepAspectRatio)
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, results_dir: str = "results"):
+        super().__init__()
+        self._results_dir = results_dir
+        self._data_dir = ""
+        self._output_dir = None
+        self._chunks = []
+        self._chunk_index = 0
+        self._clicks = None
+        self._plane = None
+        self._pixel_type = None
+        self._czi_context = None
+        self._czidoc = None
+        self._loading = False
+
+        self.setWindowTitle("Adipose analysis")
+        self.resize(1200, 800)
+
+        self._folder_button = QPushButton("Select folder")
+        self._folder_button.clicked.connect(self._choose_folder)
+        self._folder_label = QLabel("No folder selected")
+        self._folder_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+
+        self._file_list = QListWidget()
+        self._file_list.currentItemChanged.connect(self._on_file_selected)
+
+        self._chunk_label = QLabel("")
+        self._view = ChunkView()
+        self._view.clicked.connect(self._on_image_click)
+        self._view.remove_clicked.connect(self._on_image_remove)
+
+        self._previous = QPushButton("Previous")
+        self._previous.clicked.connect(self._show_previous)
+        self._next = QPushButton("Next")
+        self._next.clicked.connect(self._show_next)
+        self._position = QLabel("")
+        self._position.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._set_navigation_enabled(False)
+
+        folder_row = QHBoxLayout()
+        folder_row.addWidget(self._folder_button)
+        folder_row.addWidget(self._folder_label, stretch=1)
+
+        view_column = QWidget()
+        view_layout = QVBoxLayout(view_column)
+        view_layout.setContentsMargins(0, 0, 0, 0)
+        view_layout.addWidget(self._chunk_label)
+        view_layout.addWidget(self._view, stretch=1)
+
+        splitter = QSplitter()
+        splitter.addWidget(self._file_list)
+        splitter.addWidget(view_column)
+        splitter.setStretchFactor(1, 1)
+        self._file_list.setMinimumWidth(220)
+
+        nav_row = QHBoxLayout()
+        nav_row.addWidget(self._previous)
+        nav_row.addWidget(self._position, stretch=1)
+        nav_row.addWidget(self._next)
+
+        central = QWidget()
+        layout = QVBoxLayout(central)
+        layout.addLayout(folder_row)
+        layout.addWidget(splitter, stretch=1)
+        layout.addLayout(nav_row)
+        self.setCentralWidget(central)
+
+    def closeEvent(self, event) -> None:
+        self._close_czi()
+        super().closeEvent(event)
+
+    def _choose_folder(self) -> None:
+        folder = QFileDialog.getExistingDirectory(self, "Select CZI folder", self._data_dir)
+        if not folder:
+            return
+        self._data_dir = folder
+        self._folder_label.setText(folder)
+        count, paths = inspect_input_data_directory(folder, ".czi")
+        self._file_list.blockSignals(True)
+        self._file_list.clear()
+        for path in sorted(paths, key=lambda item: os.path.basename(item).lower()):
+            listed = QListWidgetItem(os.path.basename(path))
+            listed.setData(Qt.ItemDataRole.UserRole, os.path.abspath(path))
+            self._file_list.addItem(listed)
+        self._file_list.blockSignals(False)
+        self._close_czi()
+        self._reset_viewer()
+        noun = "file" if count == 1 else "files"
+        self.statusBar().showMessage(f"{count} CZI {noun}")
+
+    def _on_file_selected(self, current, _previous) -> None:
+        if self._loading or current is None:
+            return
+        self._open_file(current.data(Qt.ItemDataRole.UserRole))
+
+    def _open_file(self, path: str) -> None:
+        self._loading = True
+        self._close_czi()
+        self._reset_viewer()
+        self._folder_button.setEnabled(False)
+        self._file_list.setEnabled(False)
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        error = None
+        try:
+            QApplication.processEvents()
+            output_dir = create_directories_for_results(self._results_dir, [path])[0]
+            metadata = get_and_save_metadata(path, output_dir)
+            chunks = plan_czi_chunks(metadata, division=DIVISION)
+            clicks = load_clicks(clicks_path(output_dir), path)
+            plane = default_czi_plane(metadata)
+            pixel_type = _pixel_type_for_plane(metadata, plane)
+        except Exception as exc:
+            error = exc
+        finally:
+            QApplication.restoreOverrideCursor()
+            self._folder_button.setEnabled(True)
+            self._file_list.setEnabled(True)
+            self._loading = False
+        if error is not None:
+            QMessageBox.critical(self, "Could not read CZI", str(error))
+            return
+
+        self._output_dir = output_dir
+        self._chunks = chunks
+        self._clicks = clicks
+        self._plane = plane
+        self._pixel_type = pixel_type
+        try:
+            self._open_reader(path)
+            index, array = self._find_content(-1, 1)
+            if index is None:
+                self.statusBar().showMessage(output_dir)
+                return
+            self._chunk_index = index
+            self._show_chunk(array)
+        except Exception as exc:
+            self._close_czi()
+            self._reset_viewer()
+            QMessageBox.critical(self, "Could not read CZI", str(exc))
+            return
+        self.statusBar().showMessage(output_dir)
+
+    def _show_previous(self) -> None:
+        self._step(-1)
+
+    def _show_next(self) -> None:
+        self._step(1)
+
+    def _step(self, delta: int) -> None:
+        try:
+            index, array = self._find_content(self._chunk_index, delta)
+        except Exception as exc:
+            QMessageBox.critical(self, "Could not read chunk", str(exc))
+            return
+        if index is None:
+            if delta > 0:
+                self._next.setEnabled(False)
+            else:
+                self._previous.setEnabled(False)
+            return
+        self._chunk_index = index
+        self._show_chunk(array)
+
+    def _find_content(self, start: int, step: int):
+        """Read in one direction until a chunk is not background.
+
+        Returns ``(index, array)`` for the chunk already decoded. ``(None, None)``
+        means every candidate in that direction is background.
+        """
+        cached = {}
+
+        def hidden(index: int) -> bool:
+            array = read_czi_region(self._czidoc, self._chunks[index]["roi"], self._plane)
+            cached["array"] = array
+            return is_background_image(array)
+
+        self._loading = True
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            index = next_content_index(len(self._chunks), start, step, hidden)
+        finally:
+            QApplication.restoreOverrideCursor()
+            self._loading = False
+        if index is None:
+            return None, None
+        return index, cached["array"]
+
+    def _on_image_click(self, chunk_x: float, chunk_y: float) -> None:
+        if not self._chunks or self._output_dir is None or self._clicks is None:
+            return
+        record = record_click(self._chunks[self._chunk_index], chunk_x, chunk_y)
+        if record is None:
+            return
+        self._clicks["clicks"].append(record)
+        save_clicks(clicks_path(self._output_dir), self._clicks)
+        self._view.add_dot(record["chunk_x"], record["chunk_y"])
+
+    def _on_image_remove(self, chunk_x: float, chunk_y: float) -> None:
+        if not self._chunks or self._output_dir is None or self._clicks is None:
+            return
+        chunk = self._chunks[self._chunk_index]
+        index = index_of_click_at(
+            self._clicks,
+            chunk["index"],
+            chunk["division"],
+            chunk_x,
+            chunk_y,
+            DOT_RADIUS,
+        )
+        if index is None:
+            return
+        del self._clicks["clicks"][index]
+        save_clicks(clicks_path(self._output_dir), self._clicks)
+        self._view.set_dots(self._dot_points(chunk))
+
+    def _dot_points(self, chunk: dict) -> list[tuple[int, int]]:
+        return [
+            (click["chunk_x"], click["chunk_y"])
+            for click in clicks_for_chunk(self._clicks, chunk["index"], chunk["division"])
+        ]
+
+    def _show_chunk(self, array=None) -> None:
+        total = len(self._chunks)
+        if total == 0 or self._czidoc is None:
+            self._view.clear_image()
+            self._position.setText("")
+            self._chunk_label.setText("")
+            self._set_navigation_enabled(False)
+            return
+
+        chunk = self._chunks[self._chunk_index]
+        if array is None:
+            array = read_czi_region(self._czidoc, chunk["roi"], self._plane)
+        self._view.show_array(image_for_display(array, self._pixel_type))
+        self._view.set_dots(self._dot_points(chunk))
+
+        roi = chunk["roi"]
+        max_row = max(item["row"] for item in self._chunks)
+        max_column = max(item["column"] for item in self._chunks)
+        self._position.setText(
+            f"Row : {chunk['row']}/{max_row}    Column : {chunk['column']}/{max_column}"
+        )
+        self._chunk_label.setText(
+            f"r{chunk['row']} c{chunk['column']}  "
+            f"({roi['x']}, {roi['y']}, {roi['width']}x{roi['height']})"
+        )
+        self._previous.setEnabled(self._chunk_index > 0)
+        self._next.setEnabled(self._chunk_index + 1 < total)
+
+    def _open_reader(self, path: str) -> None:
+        from pylibCZIrw import czi as pyczi
+
+        self._czi_context = pyczi.open_czi(os.fspath(path))
+        self._czidoc = self._czi_context.__enter__()
+
+    def _close_czi(self) -> None:
+        context = self._czi_context
+        self._czi_context = None
+        self._czidoc = None
+        if context is not None:
+            context.__exit__(None, None, None)
+
+    def _reset_viewer(self) -> None:
+        self._output_dir = None
+        self._chunks = []
+        self._chunk_index = 0
+        self._clicks = None
+        self._plane = None
+        self._pixel_type = None
+        self._view.clear_image()
+        self._chunk_label.setText("")
+        self._position.setText("")
+        self._set_navigation_enabled(False)
+
+    def _set_navigation_enabled(self, enabled: bool) -> None:
+        self._previous.setEnabled(enabled)
+        self._next.setEnabled(enabled)
+
+
+def qimage_from_array(array):
+    """Copy a gray or RGB uint8 array into a ``QImage``."""
+    import numpy as np
+
+    array = np.asarray(array)
+    if array.ndim == 3 and array.shape[2] == 1:
+        array = array[..., 0]
+    if array.dtype != np.uint8:
+        raise ValueError(f"display array must be uint8, got {array.dtype}")
+
+    if array.ndim == 2:
+        array = np.ascontiguousarray(array)
+        height, width = array.shape
+        image_format = QImage.Format.Format_Grayscale8
+    elif array.ndim == 3 and array.shape[2] >= 3:
+        array = np.ascontiguousarray(array[..., :3])
+        height, width, _ = array.shape
+        image_format = QImage.Format.Format_RGB888
+    else:
+        raise ValueError(f"cannot display array with shape {array.shape}")
+
+    image = QImage(array.data, width, height, int(array.strides[0]), image_format)
+    copied = image.copy()
+    if copied.isNull():
+        raise ValueError(f"could not display array with shape {array.shape}")
+    return copied
+
+
+def main(results_dir: str = "results") -> int:
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow(results_dir=results_dir)
+    window.show()
+    return app.exec()

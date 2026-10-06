@@ -5,3 +5,5 @@ jupyterlab
 seaborn
 pandas
 tqdm
+pytest
+PySide6
