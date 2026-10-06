@@ -4,6 +4,8 @@ import os
 import pytest
 
 from gui.clicks import (
+    clear_chunk_clicks,
+    clear_file_clicks,
     clicks_for_chunk,
     clicks_path,
     index_of_click_at,
@@ -82,6 +84,63 @@ def test_load_clicks_rejects_a_file_that_is_not_a_click_document(tmp_path):
 
     with pytest.raises(ValueError):
         load_clicks(path, os.path.join(tmp_path, "slide.czi"))
+
+
+def test_clear_chunk_clicks_keeps_other_chunks_and_divisions():
+    other_chunk = record_click(_chunk(), 5, 6)
+    other_chunk["chunk_index"] = 4
+    tile_click = record_click(_chunk(division="tile"), 3, 4)
+    second_on_tile = record_click(_chunk(), 7, 8)
+    document = {
+        "source": "/slide.czi",
+        "clicks": [
+            record_click(_chunk(), 1, 2),
+            tile_click,
+            other_chunk,
+            second_on_tile,
+        ],
+    }
+
+    removed = clear_chunk_clicks(document, 3, "stride")
+
+    assert removed == 2
+    assert document["clicks"] == [tile_click, other_chunk]
+    assert document["source"] == "/slide.czi"
+
+
+def test_clear_chunk_clicks_leaves_a_document_with_no_match_unchanged():
+    click = record_click(_chunk(division="tile"), 3, 4)
+    document = {"source": "/slide.czi", "clicks": [click]}
+
+    assert clear_chunk_clicks(document, 3, "stride") == 0
+    assert document["clicks"] == [click]
+
+
+def test_clear_file_clicks_drops_every_point_and_keeps_the_source():
+    document = {
+        "source": "/slide.czi",
+        "clicks": [
+            record_click(_chunk(), 1, 2),
+            record_click(_chunk(division="tile"), 3, 4),
+        ],
+    }
+
+    assert clear_file_clicks(document) == 2
+    assert document == {"source": "/slide.czi", "clicks": []}
+
+
+def test_cleared_clicks_round_trip_through_json(tmp_path):
+    source = os.path.join(tmp_path, "0806_CD14.czi")
+    path = clicks_path(tmp_path)
+    document = new_clicks(source)
+    document["clicks"].append(record_click(_chunk(), 1, 2))
+    document["clicks"].append(record_click(_chunk(), 3, 4))
+    clear_file_clicks(document)
+    save_clicks(path, document)
+
+    loaded = load_clicks(path, source)
+    assert loaded["clicks"] == []
+    assert loaded["source"] == os.path.abspath(source)
 
 
 def test_clicks_for_chunk_keeps_only_the_matching_division():

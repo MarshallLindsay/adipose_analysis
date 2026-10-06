@@ -65,6 +65,25 @@ def clicks_for_chunk(document: dict, chunk_index: int, division: str) -> list[di
     ]
 
 
+def clear_chunk_clicks(document: dict, chunk_index: int, division: str) -> int:
+    """Remove clicks for one chunk of one division. Return how many were removed."""
+    kept = [
+        click
+        for click in document["clicks"]
+        if click.get("chunk_index") != chunk_index or click.get("division") != division
+    ]
+    removed = len(document["clicks"]) - len(kept)
+    document["clicks"] = kept
+    return removed
+
+
+def clear_file_clicks(document: dict) -> int:
+    """Remove every click. The source path is kept. Return how many were removed."""
+    removed = len(document["clicks"])
+    document["clicks"] = []
+    return removed
+
+
 def index_of_click_at(
     document: dict,
     chunk_index: int,

@@ -22,12 +22,22 @@ from PySide6.QtWidgets import (
 )
 
 from gui.clicks import (
+    clear_chunk_clicks,
+    clear_file_clicks,
     clicks_for_chunk,
     clicks_path,
     index_of_click_at,
     load_clicks,
     record_click,
     save_clicks,
+)
+from gui.progress import (
+    forward_progress,
+    load_progress,
+    new_progress,
+    progress_path,
+    resume_chunk_index,
+    save_progress,
 )
 from utils import (
     _pixel_type_for_plane,
@@ -134,12 +144,13 @@ class ChunkView(QGraphicsView):
 class MainWindow(QMainWindow):
     def __init__(self, results_dir: str = "results"):
         super().__init__()
-        self._results_dir = results_dir
+        self._results_dir = os.path.abspath(results_dir)
         self._data_dir = ""
         self._output_dir = None
         self._chunks = []
         self._chunk_index = 0
         self._clicks = None
+        self._progress = None
         self._plane = None
         self._pixel_type = None
         self._czi_context = None
@@ -149,10 +160,17 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("Adipose analysis")
         self.resize(1200, 800)
 
-        self._folder_button = QPushButton("Select folder")
+        self._folder_button = QPushButton("Select data folder")
         self._folder_button.clicked.connect(self._choose_folder)
         self._folder_label = QLabel("No folder selected")
         self._folder_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self._click_count = QLabel("Clicks: 0")
+        self._click_count.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+
+        self._results_button = QPushButton("Select results folder")
+        self._results_button.clicked.connect(self._choose_results_folder)
+        self._results_label = QLabel(self._results_dir)
+        self._results_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
 
         self._file_list = QListWidget()
         self._file_list.currentItemChanged.connect(self._on_file_selected)
@@ -168,11 +186,23 @@ class MainWindow(QMainWindow):
         self._next.clicked.connect(self._show_next)
         self._position = QLabel("")
         self._position.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._clear_tile = QPushButton("Clear tile points")
+        self._clear_tile.clicked.connect(self._clear_tile_points)
+        self._save_progress = QPushButton("Save progress")
+        self._save_progress.clicked.connect(self._save_progress_location)
+        self._clear_file = QPushButton("Clear file points")
+        self._clear_file.clicked.connect(self._clear_file_points)
         self._set_navigation_enabled(False)
+        self._set_point_actions_enabled(False)
 
         folder_row = QHBoxLayout()
         folder_row.addWidget(self._folder_button)
         folder_row.addWidget(self._folder_label, stretch=1)
+        folder_row.addWidget(self._click_count)
+
+        results_row = QHBoxLayout()
+        results_row.addWidget(self._results_button)
+        results_row.addWidget(self._results_label, stretch=1)
 
         view_column = QWidget()
         view_layout = QVBoxLayout(view_column)
@@ -191,11 +221,20 @@ class MainWindow(QMainWindow):
         nav_row.addWidget(self._position, stretch=1)
         nav_row.addWidget(self._next)
 
+        point_row = QHBoxLayout()
+        point_row.addWidget(self._clear_tile)
+        point_row.addStretch(1)
+        point_row.addWidget(self._save_progress)
+        point_row.addStretch(1)
+        point_row.addWidget(self._clear_file)
+
         central = QWidget()
         layout = QVBoxLayout(central)
         layout.addLayout(folder_row)
+        layout.addLayout(results_row)
         layout.addWidget(splitter, stretch=1)
         layout.addLayout(nav_row)
+        layout.addLayout(point_row)
         self.setCentralWidget(central)
 
     def closeEvent(self, event) -> None:
@@ -221,6 +260,22 @@ class MainWindow(QMainWindow):
         noun = "file" if count == 1 else "files"
         self.statusBar().showMessage(f"{count} CZI {noun}")
 
+    def _choose_results_folder(self) -> None:
+        start = self._results_dir if os.path.isdir(self._results_dir) else os.getcwd()
+        folder = QFileDialog.getExistingDirectory(self, "Select results folder", start)
+        if not folder:
+            return
+        folder = os.path.abspath(folder)
+        if folder == self._results_dir:
+            return
+        self._results_dir = folder
+        self._results_label.setText(folder)
+        current = self._file_list.currentItem()
+        if current is not None:
+            self._open_file(current.data(Qt.ItemDataRole.UserRole))
+            return
+        self.statusBar().showMessage(folder)
+
     def _on_file_selected(self, current, _previous) -> None:
         if self._loading or current is None:
             return
@@ -231,6 +286,7 @@ class MainWindow(QMainWindow):
         self._close_czi()
         self._reset_viewer()
         self._folder_button.setEnabled(False)
+        self._results_button.setEnabled(False)
         self._file_list.setEnabled(False)
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         error = None
@@ -240,6 +296,7 @@ class MainWindow(QMainWindow):
             metadata = get_and_save_metadata(path, output_dir)
             chunks = plan_czi_chunks(metadata, division=DIVISION)
             clicks = load_clicks(clicks_path(output_dir), path)
+            progress = load_progress(progress_path(output_dir), path)
             plane = default_czi_plane(metadata)
             pixel_type = _pixel_type_for_plane(metadata, plane)
         except Exception as exc:
@@ -247,6 +304,7 @@ class MainWindow(QMainWindow):
         finally:
             QApplication.restoreOverrideCursor()
             self._folder_button.setEnabled(True)
+            self._results_button.setEnabled(True)
             self._file_list.setEnabled(True)
             self._loading = False
         if error is not None:
@@ -256,11 +314,22 @@ class MainWindow(QMainWindow):
         self._output_dir = output_dir
         self._chunks = chunks
         self._clicks = clicks
+        self._progress = progress
         self._plane = plane
         self._pixel_type = pixel_type
+        self._refresh_click_count()
         try:
             self._open_reader(path)
-            index, array = self._find_content(-1, 1)
+            resume = resume_chunk_index(chunks, clicks, progress)
+            if resume is None:
+                index, array = self._find_content(-1, 1)
+            else:
+                QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+                try:
+                    array = self._read_chunk(resume)
+                finally:
+                    QApplication.restoreOverrideCursor()
+                index = resume
             if index is None:
                 self.statusBar().showMessage(output_dir)
                 return
@@ -303,7 +372,7 @@ class MainWindow(QMainWindow):
         cached = {}
 
         def hidden(index: int) -> bool:
-            array = read_czi_region(self._czidoc, self._chunks[index]["roi"], self._plane)
+            array = self._read_chunk(index)
             cached["array"] = array
             return is_background_image(array)
 
@@ -318,15 +387,39 @@ class MainWindow(QMainWindow):
             return None, None
         return index, cached["array"]
 
+    def _read_chunk(self, index: int):
+        return read_czi_region(self._czidoc, self._chunks[index]["roi"], self._plane)
+
+    def _save_progress_location(self) -> None:
+        if not self._chunks or self._output_dir is None or self._clicks is None:
+            return
+        chunk = self._chunks[self._chunk_index]
+        document = new_progress(self._clicks["source"], chunk)
+        save_progress(progress_path(self._output_dir), document)
+        self._progress = document
+        self.statusBar().showMessage("Progress saved")
+
     def _on_image_click(self, chunk_x: float, chunk_y: float) -> None:
         if not self._chunks or self._output_dir is None or self._clicks is None:
             return
-        record = record_click(self._chunks[self._chunk_index], chunk_x, chunk_y)
+        chunk = self._chunks[self._chunk_index]
+        record = record_click(chunk, chunk_x, chunk_y)
         if record is None:
             return
+        updated = forward_progress(
+            self._chunks,
+            self._clicks,
+            self._progress,
+            chunk,
+            self._clicks["source"],
+        )
         self._clicks["clicks"].append(record)
         save_clicks(clicks_path(self._output_dir), self._clicks)
+        if updated is not None:
+            save_progress(progress_path(self._output_dir), updated)
+            self._progress = updated
         self._view.add_dot(record["chunk_x"], record["chunk_y"])
+        self._refresh_click_count()
 
     def _on_image_remove(self, chunk_x: float, chunk_y: float) -> None:
         if not self._chunks or self._output_dir is None or self._clicks is None:
@@ -345,6 +438,33 @@ class MainWindow(QMainWindow):
         del self._clicks["clicks"][index]
         save_clicks(clicks_path(self._output_dir), self._clicks)
         self._view.set_dots(self._dot_points(chunk))
+        self._refresh_click_count()
+
+    def _clear_tile_points(self) -> None:
+        if not self._chunks or self._output_dir is None or self._clicks is None:
+            return
+        chunk = self._chunks[self._chunk_index]
+        clear_chunk_clicks(self._clicks, chunk["index"], chunk["division"])
+        save_clicks(clicks_path(self._output_dir), self._clicks)
+        self._view.set_dots([])
+        self._refresh_click_count()
+
+    def _clear_file_points(self) -> None:
+        if not self._chunks or self._output_dir is None or self._clicks is None:
+            return
+        answer = QMessageBox.question(
+            self,
+            "Clear file points",
+            "Clear all points saved for this file?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        clear_file_clicks(self._clicks)
+        save_clicks(clicks_path(self._output_dir), self._clicks)
+        self._view.set_dots([])
+        self._refresh_click_count()
 
     def _dot_points(self, chunk: dict) -> list[tuple[int, int]]:
         return [
@@ -359,6 +479,7 @@ class MainWindow(QMainWindow):
             self._position.setText("")
             self._chunk_label.setText("")
             self._set_navigation_enabled(False)
+            self._set_point_actions_enabled(False)
             return
 
         chunk = self._chunks[self._chunk_index]
@@ -379,6 +500,7 @@ class MainWindow(QMainWindow):
         )
         self._previous.setEnabled(self._chunk_index > 0)
         self._next.setEnabled(self._chunk_index + 1 < total)
+        self._set_point_actions_enabled(True)
 
     def _open_reader(self, path: str) -> None:
         from pylibCZIrw import czi as pyczi
@@ -398,16 +520,28 @@ class MainWindow(QMainWindow):
         self._chunks = []
         self._chunk_index = 0
         self._clicks = None
+        self._progress = None
         self._plane = None
         self._pixel_type = None
         self._view.clear_image()
         self._chunk_label.setText("")
         self._position.setText("")
         self._set_navigation_enabled(False)
+        self._set_point_actions_enabled(False)
+        self._refresh_click_count()
+
+    def _refresh_click_count(self) -> None:
+        count = 0 if self._clicks is None else len(self._clicks["clicks"])
+        self._click_count.setText(f"Clicks: {count}")
 
     def _set_navigation_enabled(self, enabled: bool) -> None:
         self._previous.setEnabled(enabled)
         self._next.setEnabled(enabled)
+
+    def _set_point_actions_enabled(self, enabled: bool) -> None:
+        self._clear_tile.setEnabled(enabled)
+        self._save_progress.setEnabled(enabled)
+        self._clear_file.setEnabled(enabled)
 
 
 def qimage_from_array(array):

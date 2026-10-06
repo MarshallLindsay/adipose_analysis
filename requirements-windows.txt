@@ -1,0 +1,7 @@
+# Runtime and freeze tools for the Windows executable.
+# Do not install pylibCZIrw from PyPI. Build it from the local checkout
+# into this same environment before running PyInstaller.
+# The vcpkg build and the open/click check are in packaging/adipose.spec.
+PySide6
+numpy
+pyinstaller
