@@ -39,6 +39,12 @@ from gui.progress import (
     resume_chunk_index,
     save_progress,
 )
+from gui.tile_errors import (
+    load_tile_errors,
+    record_tile_error,
+    save_tile_errors,
+    tile_errors_path,
+)
 from utils import (
     _pixel_type_for_plane,
     create_directories_for_results,
@@ -150,6 +156,7 @@ class MainWindow(QMainWindow):
         self._chunks = []
         self._chunk_index = 0
         self._clicks = None
+        self._tile_errors = None
         self._progress = None
         self._plane = None
         self._pixel_type = None
@@ -164,6 +171,8 @@ class MainWindow(QMainWindow):
         self._folder_button.clicked.connect(self._choose_folder)
         self._folder_label = QLabel("No folder selected")
         self._folder_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self._error_count = QLabel("Errors: 0")
+        self._error_count.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self._click_count = QLabel("Clicks: 0")
         self._click_count.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
 
@@ -198,6 +207,7 @@ class MainWindow(QMainWindow):
         folder_row = QHBoxLayout()
         folder_row.addWidget(self._folder_button)
         folder_row.addWidget(self._folder_label, stretch=1)
+        folder_row.addWidget(self._error_count)
         folder_row.addWidget(self._click_count)
 
         results_row = QHBoxLayout()
@@ -296,6 +306,7 @@ class MainWindow(QMainWindow):
             metadata = get_and_save_metadata(path, output_dir)
             chunks = plan_czi_chunks(metadata, division=DIVISION)
             clicks = load_clicks(clicks_path(output_dir), path)
+            tile_errors = load_tile_errors(tile_errors_path(output_dir), path)
             progress = load_progress(progress_path(output_dir), path)
             plane = default_czi_plane(metadata)
             pixel_type = _pixel_type_for_plane(metadata, plane)
@@ -314,27 +325,22 @@ class MainWindow(QMainWindow):
         self._output_dir = output_dir
         self._chunks = chunks
         self._clicks = clicks
+        self._tile_errors = tile_errors
         self._progress = progress
         self._plane = plane
         self._pixel_type = pixel_type
         self._refresh_click_count()
+        self._refresh_error_count()
         try:
             self._open_reader(path)
             resume = resume_chunk_index(chunks, clicks, progress)
             if resume is None:
-                index, array = self._find_content(-1, 1)
+                found = self._advance(-1, 1)
             else:
-                QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-                try:
-                    array = self._read_chunk(resume)
-                finally:
-                    QApplication.restoreOverrideCursor()
-                index = resume
-            if index is None:
+                found = self._show_saved_tile(resume)
+            if not found:
                 self.statusBar().showMessage(output_dir)
                 return
-            self._chunk_index = index
-            self._show_chunk(array)
         except Exception as exc:
             self._close_czi()
             self._reset_viewer()
@@ -350,31 +356,68 @@ class MainWindow(QMainWindow):
 
     def _step(self, delta: int) -> None:
         try:
-            index, array = self._find_content(self._chunk_index, delta)
+            found = self._advance(self._chunk_index, delta)
         except Exception as exc:
             QMessageBox.critical(self, "Could not read chunk", str(exc))
             return
-        if index is None:
-            if delta > 0:
-                self._next.setEnabled(False)
-            else:
-                self._previous.setEnabled(False)
+        if found:
             return
-        self._chunk_index = index
-        self._show_chunk(array)
+        if delta > 0:
+            self._next.setEnabled(False)
+        else:
+            self._previous.setEnabled(False)
+
+    def _show_saved_tile(self, index: int) -> bool:
+        """Show the saved tile. A tile that fails to load is skipped."""
+        self._loading = True
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            array = self._load_chunk(index)
+        finally:
+            QApplication.restoreOverrideCursor()
+            self._loading = False
+        if array is not None and self._show_loaded(index, array):
+            return True
+        return self._advance(index, 1) or self._advance(index, -1)
+
+    def _advance(self, start: int, step: int) -> bool:
+        """Show the next tile that loads and is not background."""
+        index, array = self._find_content(start, step)
+        while index is not None:
+            if self._show_loaded(index, array):
+                return True
+            index, array = self._find_content(index, step)
+        return False
+
+    def _show_loaded(self, index: int, array) -> bool:
+        try:
+            self._show_chunk(array, index)
+        except Exception as exc:
+            self._log_tile_error(index, exc)
+            return False
+        return True
 
     def _find_content(self, start: int, step: int):
-        """Read in one direction until a chunk is not background.
+        """Read in one direction until a chunk loads and is not background.
 
         Returns ``(index, array)`` for the chunk already decoded. ``(None, None)``
-        means every candidate in that direction is background.
+        means every candidate in that direction is background or failed to load.
+        A failed load is logged and skipped.
         """
         cached = {}
 
         def hidden(index: int) -> bool:
-            array = self._read_chunk(index)
-            cached["array"] = array
-            return is_background_image(array)
+            array = self._load_chunk(index)
+            if array is None:
+                return True
+            try:
+                background = is_background_image(array)
+            except Exception as exc:
+                self._log_tile_error(index, exc)
+                return True
+            if not background:
+                cached["array"] = array
+            return background
 
         self._loading = True
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
@@ -387,8 +430,23 @@ class MainWindow(QMainWindow):
             return None, None
         return index, cached["array"]
 
+    def _load_chunk(self, index: int):
+        """Decode one tile. A failure is logged and reported as no array."""
+        try:
+            return self._read_chunk(index)
+        except Exception as exc:
+            self._log_tile_error(index, exc)
+            return None
+
     def _read_chunk(self, index: int):
         return read_czi_region(self._czidoc, self._chunks[index]["roi"], self._plane)
+
+    def _log_tile_error(self, index: int, exc: Exception) -> None:
+        if self._tile_errors is None or self._output_dir is None:
+            return
+        record_tile_error(self._tile_errors, self._chunks[index], exc)
+        save_tile_errors(tile_errors_path(self._output_dir), self._tile_errors)
+        self._refresh_error_count()
 
     def _save_progress_location(self) -> None:
         if not self._chunks or self._output_dir is None or self._clicks is None:
@@ -472,7 +530,7 @@ class MainWindow(QMainWindow):
             for click in clicks_for_chunk(self._clicks, chunk["index"], chunk["division"])
         ]
 
-    def _show_chunk(self, array=None) -> None:
+    def _show_chunk(self, array, index: int) -> None:
         total = len(self._chunks)
         if total == 0 or self._czidoc is None:
             self._view.clear_image()
@@ -482,10 +540,9 @@ class MainWindow(QMainWindow):
             self._set_point_actions_enabled(False)
             return
 
-        chunk = self._chunks[self._chunk_index]
-        if array is None:
-            array = read_czi_region(self._czidoc, chunk["roi"], self._plane)
+        chunk = self._chunks[index]
         self._view.show_array(image_for_display(array, self._pixel_type))
+        self._chunk_index = index
         self._view.set_dots(self._dot_points(chunk))
 
         roi = chunk["roi"]
@@ -520,6 +577,7 @@ class MainWindow(QMainWindow):
         self._chunks = []
         self._chunk_index = 0
         self._clicks = None
+        self._tile_errors = None
         self._progress = None
         self._plane = None
         self._pixel_type = None
@@ -529,10 +587,15 @@ class MainWindow(QMainWindow):
         self._set_navigation_enabled(False)
         self._set_point_actions_enabled(False)
         self._refresh_click_count()
+        self._refresh_error_count()
 
     def _refresh_click_count(self) -> None:
         count = 0 if self._clicks is None else len(self._clicks["clicks"])
         self._click_count.setText(f"Clicks: {count}")
+
+    def _refresh_error_count(self) -> None:
+        count = 0 if self._tile_errors is None else len(self._tile_errors["errors"])
+        self._error_count.setText(f"Errors: {count}")
 
     def _set_navigation_enabled(self, enabled: bool) -> None:
         self._previous.setEnabled(enabled)
