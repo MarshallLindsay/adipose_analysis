@@ -2,6 +2,132 @@
 
 Analysis of adipose microscopy images (CZI). Source code lives in `src/`.
 
+## Build for Windows
+
+Build on Windows using PowerShell, from a native Windows checkout of this
+project. Use **64-bit Python 3.14**; the build has been run with Python 3.14.8.
+The commands below use the virtual environment's Python explicitly, so activation
+is optional. Run commands one at a time and resolve any errors before continuing.
+
+### 1. Install the build prerequisites
+
+Install Git, Python 3.14, and Visual Studio Build Tools with the **Desktop
+development with C++** workload (including the MSVC compiler and a Windows SDK).
+
+Confirm which Python installations are available and check the selected interpreter:
+
+```powershell
+py -0p
+py -3.14 -c "import sys, struct; print(sys.executable); print(sys.version); assert struct.calcsize('P') * 8 == 64, '64-bit Python required'"
+```
+
+Install vcpkg once per machine. If it is already installed, use its existing
+directory instead of cloning it again:
+
+```powershell
+git clone https://github.com/microsoft/vcpkg.git "$env:USERPROFILE\vcpkg"
+& "$env:USERPROFILE\vcpkg\bootstrap-vcpkg.bat"
+```
+
+Set the root in each PowerShell session used for building:
+
+```powershell
+$env:VCPKG_INSTALLATION_ROOT = "$env:USERPROFILE\vcpkg"
+& "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" version
+```
+
+### 2. Prepare the Python environment
+
+From the root of the Windows project checkout:
+
+```powershell
+py -3.14 -m venv .venv-win
+.\.venv-win\Scripts\python.exe -m pip install --upgrade pip setuptools wheel packaging
+.\.venv-win\Scripts\python.exe -m pip install -r requirements-windows.txt
+.\.venv-win\Scripts\python.exe -m pip install cmake
+```
+
+Put the native CMake executable on PATH in this session. The executable in
+`.venv-win\Scripts` is a Python launcher that can fail inside an isolated build:
+
+```powershell
+$cmakeBin = & .\.venv-win\Scripts\python.exe -c "import cmake; print(cmake.CMAKE_BIN_DIR)"
+$env:PATH = "$cmakeBin;$env:PATH"
+Get-Command cmake | Select-Object Source
+cmake --version
+```
+
+The reported executable should end with `cmake\data\bin\cmake.exe`. Repeat the
+PATH setup if you open a new PowerShell session.
+
+### 3. Build and install the CZI reader
+
+Build `pylibCZIrw` from source into this same environment. Use a native Windows
+directory, rather than a WSL network path. The project's packaging instructions
+use ZEISS/pylibczirw revision `da1d0e5`, including its submodules.
+
+Choose a clone location (change this example if needed), then clone and initialize it:
+
+```powershell
+$cziSource = "$env:USERPROFILE\Documents\GitHub\pylibczirw"
+git clone https://github.com/ZEISS/pylibczirw.git "$cziSource"
+git -C "$cziSource" checkout da1d0e5
+git -C "$cziSource" submodule update --init --recursive
+```
+
+If you already have the checkout used for a successful build, set `$cziSource`
+to that directory and skip cloning. Install with build isolation disabled so the
+build can use the tools installed in `.venv-win`:
+
+```powershell
+.\.venv-win\Scripts\python.exe -m pip install --no-build-isolation "$cziSource"
+.\.venv-win\Scripts\python.exe -c "from pylibCZIrw import czi; print('CZI import OK')"
+.\.venv-win\Scripts\python.exe -m pip check
+```
+
+The source build uses vcpkg to install `curl[ssl]` and `eigen3` for
+`x64-windows-static`; the first build can take a while. The CZI import check
+must pass before packaging.
+
+### 4. Package and check the application
+
+Confirm the spec is present, then run PyInstaller from the project root:
+
+```powershell
+Test-Path .\packaging\adipose.spec
+.\.venv-win\Scripts\python.exe -m PyInstaller packaging\adipose.spec
+```
+
+The executable is `dist\AdiposeAnalysis\AdiposeAnalysis.exe`. Distribute the
+**entire `dist\AdiposeAnalysis` folder**, including its supporting files.
+
+Launch the executable, select a folder of CZI images, open a slide, navigate
+between slides, and place a click. Confirm that metadata and click files are
+written to the selected results folder. Repeat this check on the target Windows PC.
+
+### Troubleshooting
+
+- **CMake missing or `No module named 'cmake'`:** repeat the native CMake PATH
+  setup in step 2 and keep `--no-build-isolation` on the CZI install command.
+- **`vcpkg installation not found`:** set `VCPKG_INSTALLATION_ROOT` in the same
+  PowerShell session to the directory containing `vcpkg.exe`.
+- **Compiler or Windows SDK missing:** use Visual Studio Installer to install
+  the Desktop development with C++ workload.
+- **`Spec file "packaging\adipose.spec" not found`:** confirm you are in the
+  project root. The current `.gitignore` excludes `*.spec`, so a fresh clone may
+  be missing this file. Copy the existing spec from the WSL workspace:
+
+  ```powershell
+  New-Item -ItemType Directory -Force .\packaging | Out-Null
+  wsl.exe --exec cat /home/marshall/mayo/adipose_analysis/packaging/adipose.spec |
+      Set-Content -Encoding utf8 .\packaging\adipose.spec
+  ```
+
+  This command assumes the default WSL distribution contains that workspace;
+  adjust the distribution or path for your machine. To include the spec in
+  future Git clones, add `!packaging/adipose.spec` after `*.spec` in `.gitignore`
+  and commit the spec file.
+
 ## Tests
 
 Tests use pytest. Configuration is in `pyproject.toml`: the suite is `tests/`, and `src/` is on the import path so tests can `import utils` and `import main`.
