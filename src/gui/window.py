@@ -2,8 +2,8 @@
 
 import os
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QBrush, QColor, QImage, QPen, QPixmap
+from PySide6.QtCore import QRect, QSize, Qt, Signal
+from PySide6.QtGui import QBrush, QColor, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
@@ -17,6 +17,9 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QSplitter,
+    QStyle,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
     QVBoxLayout,
     QWidget,
 )
@@ -31,6 +34,7 @@ from gui.clicks import (
     record_click,
     save_clicks,
 )
+from gui.file_progress import file_progress, place_from_chunks, place_percent
 from gui.progress import (
     forward_progress,
     load_progress,
@@ -61,6 +65,10 @@ from utils import (
 
 DIVISION = "stride"
 DOT_RADIUS = 8
+PROGRESS_ROLE = Qt.ItemDataRole.UserRole + 1
+BAR_HEIGHT = 6
+BAR_GAP = 4
+BAR_COLOR = QColor(36, 120, 190)
 
 
 class ChunkView(QGraphicsView):
@@ -147,6 +155,74 @@ class ChunkView(QGraphicsView):
             self.fitInView(self._pixmap_item, Qt.AspectRatioMode.KeepAspectRatio)
 
 
+class FileProgressDelegate(QStyledItemDelegate):
+    """Filename with a bar for how far the saved place is through that file."""
+
+    def paint(self, painter, option, index) -> None:
+        styled = QStyleOptionViewItem(option)
+        self.initStyleOption(styled, index)
+        styled.text = ""
+        widget = styled.widget
+        style = widget.style() if widget is not None else QApplication.style()
+        style.drawControl(QStyle.ControlElement.CE_ItemViewItem, styled, painter, widget)
+
+        rect = styled.rect.adjusted(6, 3, -6, -3)
+        bar_rect = QRect(rect.left(), rect.bottom() - BAR_HEIGHT + 1, rect.width(), BAR_HEIGHT)
+        text_rect = QRect(rect.left(), rect.top(), rect.width(), styled.fontMetrics.height())
+        fraction = index.data(PROGRESS_ROLE)
+        percent = "" if fraction is None else place_percent(float(fraction))
+        percent_width = styled.fontMetrics.horizontalAdvance(percent) + 8 if percent else 0
+        name_width = max(0, text_rect.width() - percent_width)
+        name = styled.fontMetrics.elidedText(
+            str(index.data(Qt.ItemDataRole.DisplayRole) or ""),
+            Qt.TextElideMode.ElideRight,
+            name_width,
+        )
+
+        selected = bool(styled.state & QStyle.StateFlag.State_Selected)
+        text_role = (
+            styled.palette.ColorRole.HighlightedText
+            if selected
+            else styled.palette.ColorRole.Text
+        )
+        painter.save()
+        painter.setPen(styled.palette.color(text_role))
+        painter.drawText(
+            QRect(text_rect.left(), text_rect.top(), name_width, text_rect.height()),
+            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+            name,
+        )
+        if percent:
+            painter.drawText(
+                QRect(text_rect.right() - percent_width + 1, text_rect.top(), percent_width, text_rect.height()),
+                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
+                percent,
+            )
+        self._paint_bar(painter, bar_rect, None if fraction is None else float(fraction), selected)
+        painter.restore()
+
+    def _paint_bar(self, painter: QPainter, rect: QRect, fraction: float | None, selected: bool) -> None:
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(Qt.PenStyle.NoPen)
+        if selected:
+            track = QColor(255, 255, 255, 70)
+            fill = QColor(255, 255, 255)
+        else:
+            track = QColor(210, 210, 210)
+            fill = BAR_COLOR
+        painter.setBrush(track)
+        painter.drawRoundedRect(rect, 2, 2)
+        if fraction is None or fraction <= 0:
+            return
+        width = min(rect.width(), max(3, round(rect.width() * min(fraction, 1.0))))
+        painter.setBrush(fill)
+        painter.drawRoundedRect(QRect(rect.left(), rect.top(), width, rect.height()), 2, 2)
+
+    def sizeHint(self, option, index) -> QSize:
+        height = option.fontMetrics.height() + BAR_GAP + BAR_HEIGHT + 6
+        return QSize(220, height)
+
+
 class MainWindow(QMainWindow):
     def __init__(self, results_dir: str = "results"):
         super().__init__()
@@ -182,6 +258,9 @@ class MainWindow(QMainWindow):
         self._results_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
 
         self._file_list = QListWidget()
+        self._file_delegate = FileProgressDelegate(self._file_list)
+        self._file_list.setItemDelegate(self._file_delegate)
+        self._file_list.setUniformItemSizes(True)
         self._file_list.currentItemChanged.connect(self._on_file_selected)
 
         self._chunk_label = QLabel("")
@@ -224,7 +303,7 @@ class MainWindow(QMainWindow):
         splitter.addWidget(self._file_list)
         splitter.addWidget(view_column)
         splitter.setStretchFactor(1, 1)
-        self._file_list.setMinimumWidth(220)
+        self._file_list.setMinimumWidth(260)
 
         nav_row = QHBoxLayout()
         nav_row.addWidget(self._previous)
@@ -258,13 +337,7 @@ class MainWindow(QMainWindow):
         self._data_dir = folder
         self._folder_label.setText(folder)
         count, paths = inspect_input_data_directory(folder, ".czi")
-        self._file_list.blockSignals(True)
-        self._file_list.clear()
-        for path in sorted(paths, key=lambda item: os.path.basename(item).lower()):
-            listed = QListWidgetItem(os.path.basename(path))
-            listed.setData(Qt.ItemDataRole.UserRole, os.path.abspath(path))
-            self._file_list.addItem(listed)
-        self._file_list.blockSignals(False)
+        self._set_file_list(paths)
         self._close_czi()
         self._reset_viewer()
         noun = "file" if count == 1 else "files"
@@ -280,6 +353,7 @@ class MainWindow(QMainWindow):
             return
         self._results_dir = folder
         self._results_label.setText(folder)
+        self._refresh_file_list_progress()
         current = self._file_list.currentItem()
         if current is not None:
             self._open_file(current.data(Qt.ItemDataRole.UserRole))
@@ -455,6 +529,7 @@ class MainWindow(QMainWindow):
         document = new_progress(self._clicks["source"], chunk)
         save_progress(progress_path(self._output_dir), document)
         self._progress = document
+        self._refresh_open_file_progress()
         self.statusBar().showMessage("Progress saved")
 
     def _on_image_click(self, chunk_x: float, chunk_y: float) -> None:
@@ -478,6 +553,7 @@ class MainWindow(QMainWindow):
             self._progress = updated
         self._view.add_dot(record["chunk_x"], record["chunk_y"])
         self._refresh_click_count()
+        self._refresh_open_file_progress()
 
     def _on_image_remove(self, chunk_x: float, chunk_y: float) -> None:
         if not self._chunks or self._output_dir is None or self._clicks is None:
@@ -497,6 +573,7 @@ class MainWindow(QMainWindow):
         save_clicks(clicks_path(self._output_dir), self._clicks)
         self._view.set_dots(self._dot_points(chunk))
         self._refresh_click_count()
+        self._refresh_open_file_progress()
 
     def _clear_tile_points(self) -> None:
         if not self._chunks or self._output_dir is None or self._clicks is None:
@@ -506,6 +583,7 @@ class MainWindow(QMainWindow):
         save_clicks(clicks_path(self._output_dir), self._clicks)
         self._view.set_dots([])
         self._refresh_click_count()
+        self._refresh_open_file_progress()
 
     def _clear_file_points(self) -> None:
         if not self._chunks or self._output_dir is None or self._clicks is None:
@@ -523,6 +601,7 @@ class MainWindow(QMainWindow):
         save_clicks(clicks_path(self._output_dir), self._clicks)
         self._view.set_dots([])
         self._refresh_click_count()
+        self._refresh_open_file_progress()
 
     def _dot_points(self, chunk: dict) -> list[tuple[int, int]]:
         return [
@@ -588,6 +667,65 @@ class MainWindow(QMainWindow):
         self._set_point_actions_enabled(False)
         self._refresh_click_count()
         self._refresh_error_count()
+
+    def _set_file_list(self, paths) -> None:
+        self._file_list.blockSignals(True)
+        self._file_list.clear()
+        for path in sorted(paths, key=lambda item: os.path.basename(item).lower()):
+            listed = QListWidgetItem(os.path.basename(path))
+            listed.setData(Qt.ItemDataRole.UserRole, os.path.abspath(path))
+            self._file_list.addItem(listed)
+        self._file_list.blockSignals(False)
+        self._refresh_file_list_progress()
+
+    def _results_directory_for(self, source: str) -> str:
+        return os.path.join(self._results_dir, os.path.basename(source))
+
+    def _list_item_for(self, source: str) -> QListWidgetItem | None:
+        wanted = os.path.abspath(source)
+        for row in range(self._file_list.count()):
+            item = self._file_list.item(row)
+            if item.data(Qt.ItemDataRole.UserRole) == wanted:
+                return item
+        return None
+
+    def _apply_place(self, item: QListWidgetItem, place: dict | None, source: str) -> None:
+        name = os.path.basename(source)
+        if place is None:
+            item.setData(PROGRESS_ROLE, None)
+            item.setToolTip(f"{name}\nNot started")
+            return
+        item.setData(PROGRESS_ROLE, place["fraction"])
+        item.setToolTip(
+            f"{name}\n"
+            f"Row : {place['row']}/{place['max_row']}    "
+            f"Column : {place['column']}/{place['max_column']}"
+        )
+
+    def _refresh_file_list_progress(self) -> None:
+        for row in range(self._file_list.count()):
+            item = self._file_list.item(row)
+            source = item.data(Qt.ItemDataRole.UserRole)
+            try:
+                place = file_progress(self._results_directory_for(source), source, DIVISION)
+            except Exception:
+                place = None
+            self._apply_place(item, place, source)
+        self._file_list.viewport().update()
+
+    def _refresh_open_file_progress(self) -> None:
+        if not self._chunks or self._clicks is None:
+            return
+        source = self._clicks["source"]
+        item = self._list_item_for(source)
+        if item is None:
+            return
+        place = place_from_chunks(
+            self._chunks,
+            resume_chunk_index(self._chunks, self._clicks, self._progress),
+        )
+        self._apply_place(item, place, source)
+        self._file_list.viewport().update()
 
     def _refresh_click_count(self) -> None:
         count = 0 if self._clicks is None else len(self._clicks["clicks"])
