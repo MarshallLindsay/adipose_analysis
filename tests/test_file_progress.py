@@ -203,8 +203,13 @@ def test_clearing_tile_points_moves_the_bar_back_to_the_remaining_point(tmp_path
     window._chunks = chunks
     window._chunk_index = 2
     window._clicks = new_clicks(source)
+    survivor = next(chunk for chunk in chunks if chunk["row"] == 3)
     window._clicks["clicks"].extend(
-        [record_click(chunks[0], 1, 1), record_click(chunks[2], 1, 1)]
+        [
+            record_click(chunks[0], 1, 1),
+            record_click(chunks[2], 1, 1),
+            record_click(survivor, 1, 1),
+        ]
     )
     window._progress = new_progress(source, chunks[2])
     save_progress(progress_path(tmp_path), window._progress)
@@ -212,8 +217,9 @@ def test_clearing_tile_points_moves_the_bar_back_to_the_remaining_point(tmp_path
     window._clear_tile_points()
 
     item = window._file_list.item(0)
-    assert item.data(PROGRESS_ROLE) == pytest.approx(1 / len(chunks))
-    assert load_progress(progress_path(tmp_path), source)["chunk_index"] == chunks[0]["index"]
+    assert [click["chunk_index"] for click in window._clicks["clicks"]] == [survivor["index"]]
+    assert item.data(PROGRESS_ROLE) == pytest.approx((survivor["index"] + 1) / len(chunks))
+    assert load_progress(progress_path(tmp_path), source)["chunk_index"] == survivor["index"]
 
 
 def test_clearing_file_points_clears_the_bar(tmp_path, monkeypatch):

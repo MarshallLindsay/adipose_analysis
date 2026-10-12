@@ -8,15 +8,29 @@ import numpy as np
 import pytest
 from PySide6.QtWidgets import (
     QApplication,
+    QGraphicsEllipseItem,
     QGraphicsLineItem,
     QGraphicsRectItem,
 )
 
+from gui.blocks import (
+    block_anchor,
+    block_containing,
+    block_key,
+    block_neighborhood,
+)
 from gui.clicks import new_clicks
 from gui.minimap import chunk_at_point, neighbor_chunks, overview_crop
 from gui.progress import new_progress
 from gui.tile_errors import new_tile_errors
-from gui.window import CLICK_OVERVIEW_RADIUS, DOT_COLOR, MINIMAP_EDGE, REGION_EDGE, MainWindow
+from gui.window import (
+    CLICK_OVERVIEW_RADIUS,
+    CLICK_RADIUS,
+    DOT_COLOR,
+    MINIMAP_EDGE,
+    REGION_EDGE,
+    MainWindow,
+)
 from utils import get_czi_layer0_bounds, layer0_point_to_overview, overview_point_to_layer0, plan_czi_chunks
 
 
@@ -83,7 +97,7 @@ def test_a_crop_click_on_a_shared_edge_selects_the_tile_that_starts_there():
     assert (inside["row"], inside["column"]) == (2, 2)
 
 
-def test_minimap_shows_a_click_and_jumps_to_the_selected_tile(tmp_path, monkeypatch):
+def test_minimap_shows_a_click_and_jumps_to_the_selected_block(tmp_path, monkeypatch):
     window, chunks, bounds, overview_size = _ready_window(tmp_path)
     center = _at(chunks, 2, 2)
     right = _at(chunks, 2, 3)
@@ -107,20 +121,33 @@ def test_minimap_shows_a_click_and_jumps_to_the_selected_tile(tmp_path, monkeypa
         return _tile()
 
     window._read_chunk = read_chunk
-    window._show_chunk(_tile(), center["index"])
+    members = block_containing(chunks, center["index"])
+    window._show_block(members, {chunk["index"]: _tile() for chunk in members})
 
-    crop = overview_crop(bounds, overview_size, neighbor_chunks(chunks, 2, 2))
+    block_row, block_column = block_key(center)
+    neighbors = block_neighborhood(chunks, block_row, block_column)
+    crop = overview_crop(bounds, overview_size, neighbors)
     assert not window._minimap.isHidden()
     assert window._minimap_crop == crop
     expected_x, expected_y = _local(bounds, overview_size, crop, 350.5, 250.5)
     _assert_cross(_lines(window._minimap), expected_x, expected_y)
-    _assert_current_tile(window._minimap, _local_rect(bounds, overview_size, crop, center["roi"]))
+    _assert_current_tiles(
+        window._minimap,
+        [_local_rect(bounds, overview_size, crop, chunk["roi"]) for chunk in members],
+        len(neighbors),
+    )
+
+    inside_x, inside_y = _local(bounds, overview_size, crop, 50, 50)
+    window._on_minimap_click(inside_x, inside_y)
+    assert window._chunk_index == block_anchor(members)["index"]
+    assert reads == []
 
     click_x, click_y = _local(bounds, overview_size, crop, 350, 250)
     window._on_minimap_click(click_x, click_y)
 
-    assert window._chunk_index == right["index"]
-    assert reads == [right["index"]]
+    target = block_containing(chunks, right["index"])
+    assert window._chunk_index == block_anchor(target)["index"]
+    assert reads == [chunk["index"] for chunk in target]
     assert window._progress["chunk_index"] == center["index"]
 
     def fake_read(_czidoc, _roi, _plane, zoom=1.0):
@@ -136,11 +163,18 @@ def test_changing_clicks_redraws_minimap_crosses_without_reading_a_chunk(tmp_pat
     window, chunks, bounds, overview_size = _ready_window(tmp_path)
     center = _at(chunks, 2, 2)
     window._read_chunk = lambda index: pytest.fail("the chunk image should stay loaded")
-    window._show_chunk(_tile(), center["index"])
+    members = block_containing(chunks, center["index"])
+    window._show_block(members, {chunk["index"]: _tile() for chunk in members})
     assert _lines(window._minimap) == []
 
-    window._on_image_click(1.2, 3.4)
+    window._on_image_click(201.2, 203.4)
 
+    click = window._clicks["clicks"][0]
+    assert (click["row"], click["column"], click["chunk_x"], click["chunk_y"]) == (2, 2, 1, 3)
+    dots = [item for item in window._view.scene().items() if isinstance(item, QGraphicsEllipseItem)]
+    assert len(dots) == 1
+    assert dots[0].rect().width() == CLICK_RADIUS * 2
+    assert dots[0].rect().height() == CLICK_RADIUS * 2
     crop = window._minimap_crop
     expected_x, expected_y = _local(bounds, overview_size, crop, 201.5, 203.5)
     _assert_cross(_lines(window._minimap), expected_x, expected_y)
@@ -149,11 +183,13 @@ def test_changing_clicks_redraws_minimap_crosses_without_reading_a_chunk(tmp_pat
     assert _lines(window._minimap) == []
 
 
-def test_a_failed_minimap_jump_stays_on_the_current_tile(tmp_path):
+def test_a_failed_minimap_jump_stays_on_the_current_block(tmp_path):
     window, chunks, bounds, overview_size = _ready_window(tmp_path)
     center = _at(chunks, 2, 2)
     right = _at(chunks, 2, 3)
-    window._show_chunk(_tile(), center["index"])
+    members = block_containing(chunks, center["index"])
+    window._show_block(members, {chunk["index"]: _tile() for chunk in members})
+    anchor = window._chunk_index
 
     def read_chunk(_index):
         raise RuntimeError("missing")
@@ -163,10 +199,12 @@ def test_a_failed_minimap_jump_stays_on_the_current_tile(tmp_path):
     click_x, click_y = _local(bounds, overview_size, crop, 350, 250)
     window._on_minimap_click(click_x, click_y)
 
-    assert window._chunk_index == center["index"]
+    target = block_containing(chunks, right["index"])
+    assert window._chunk_index == anchor
     assert window.statusBar().currentMessage() == "Could not open that tile"
-    assert window._tile_errors["errors"][0]["chunk_index"] == right["index"]
-    assert window._tile_errors["errors"][0]["error"] == "RuntimeError: missing"
+    errors = window._tile_errors["errors"]
+    assert [item["chunk_index"] for item in errors] == [chunk["index"] for chunk in target]
+    assert errors[0]["error"] == "RuntimeError: missing"
 
 
 def _ready_window(tmp_path):
@@ -188,7 +226,12 @@ def _ready_window(tmp_path):
     window._overview_zoom = 1
     window._overview_size = overview_size
     window._overview_image = np.zeros((50, 50, 3), dtype=np.uint8)
-    window._region_points = []
+    window._region_points = [
+        {"image_x": 0, "image_y": 0},
+        {"image_x": 500, "image_y": 0},
+        {"image_x": 500, "image_y": 500},
+        {"image_x": 0, "image_y": 500},
+    ]
     window._plane = {}
     return window, chunks, bounds, overview_size
 
@@ -249,7 +292,7 @@ def _assert_cross(lines, center_x, center_y):
     assert slopes == {1, -1}
 
 
-def _assert_current_tile(view, expected):
+def _assert_current_tiles(view, expected, neighbor_count):
     current = [
         item
         for item in view.scene().items()
@@ -260,8 +303,11 @@ def _assert_current_tile(view, expected):
         for item in view.scene().items()
         if isinstance(item, QGraphicsRectItem) and item.pen().color().name() == MINIMAP_EDGE.name()
     ]
-    assert len(current) == 1
-    assert len(others) == 9
-    rect = current[0].rect()
-    assert (rect.x(), rect.y(), rect.width(), rect.height()) == pytest.approx(expected)
+    assert len(current) == len(expected)
+    assert len(others) == neighbor_count
+    actual = sorted(
+        (item.rect().x(), item.rect().y(), item.rect().width(), item.rect().height()) for item in current
+    )
+    wanted = sorted(tuple(rect) for rect in expected)
+    assert actual == pytest.approx(wanted)
     assert current[0].pen().widthF() > others[0].pen().widthF()

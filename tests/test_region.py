@@ -141,7 +141,7 @@ def _stride_metadata():
     return {
         "geometry": {
             "dimensions": {
-                "X": {"start": 0, "end": 300},
+                "X": {"start": 0, "end": 600},
                 "Y": {"start": 0, "end": 100},
                 "C": {"start": 0, "end": 1},
             },
@@ -268,38 +268,57 @@ def _assert_cross(lines, center_x, center_y):
 
 
 def test_approve_region_skips_tiles_outside_the_polygon(tmp_path):
-    points = _polygon((101, 1), (299, 1), (299, 99), (101, 99))
+    points = _polygon((101, 1), (499, 1), (499, 99), (101, 99))
     window, _chunks, reads = _prepare(tmp_path, points)
     window._read_chunk = _content_reader(reads, background_index=1)
 
     window._approve_region()
 
     assert window._mode == "tiles"
-    assert window._chunk_index == 2
+    assert window._chunk_index == 0
     assert reads == [1, 2]
     assert 0 not in reads
+    assert window._next.isEnabled()
     assert not window._approve_button.isEnabled()
     saved = load_region(region_path(tmp_path), window._source)
     assert saved["approved"] is True
     assert saved["points"] == points
 
     window._show_previous()
-    assert window._chunk_index == 2
-    assert reads == [1, 2, 1]
+    assert window._chunk_index == 0
+    assert reads == [1, 2]
+    assert not window._previous.isEnabled()
+
+    window._show_next()
+    assert window._chunk_index == 3
+    assert reads == [1, 2, 3, 4]
+    assert 5 not in reads
+    assert window._previous.isEnabled()
+    window._show_previous()
+    assert window._chunk_index == 0
     assert not window._previous.isEnabled()
 
 
 def test_approve_region_resumes_a_saved_tile_inside_the_polygon(tmp_path):
-    points = _polygon((101, 1), (299, 1), (299, 99), (101, 99))
-    window, _chunks, reads = _prepare(tmp_path, points, progress_index=1)
+    points = _polygon((101, 1), (499, 1), (499, 99), (101, 99))
+    window, _chunks, reads = _prepare(tmp_path, points, progress_index=2)
     window._approve_region()
-    assert window._chunk_index == 1
-    assert reads == [1]
+    assert window._chunk_index == 0
+    assert reads == [1, 2]
     assert window._next.isEnabled()
     window._show_next()
-    assert window._chunk_index == 2
-    assert reads == [1, 2]
+    assert window._chunk_index == 3
+    assert reads == [1, 2, 3, 4]
     assert window._previous.isEnabled()
+
+
+def test_approve_region_opens_the_block_when_only_the_saved_chunk_is_outside(tmp_path):
+    points = _polygon((101, 1), (499, 1), (499, 99), (101, 99))
+    window, _chunks, reads = _prepare(tmp_path, points, progress_index=0)
+    window._approve_region()
+    assert window._chunk_index == 0
+    assert reads == [1, 2]
+    assert 0 not in reads
 
 
 def test_return_to_overview_restores_the_polygon(tmp_path, monkeypatch):
@@ -325,11 +344,11 @@ def test_return_to_overview_restores_the_polygon(tmp_path, monkeypatch):
 
 
 def test_approve_region_starts_over_when_the_saved_place_is_outside(tmp_path):
-    points = _polygon((210, 10), (290, 10), (250, 90))
+    points = _polygon((310, 10), (590, 10), (450, 90))
     window, _chunks, reads = _prepare(tmp_path, points, progress_index=0)
     window._approve_region()
-    assert window._chunk_index == 2
-    assert reads == [2]
+    assert window._chunk_index == 3
+    assert reads == [3, 4, 5]
 
 
 def test_approve_region_stays_on_the_overview_when_no_tile_meets_the_polygon(tmp_path):

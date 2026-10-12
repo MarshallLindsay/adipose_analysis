@@ -145,7 +145,7 @@ def test_clearing_the_furthest_tile_moves_progress_back_to_the_remaining_click()
     progress = new_progress("/slide.czi", chunks[4])
     clicks = {"clicks": [_click(1)]}
 
-    updated = reconcile_progress(chunks, clicks, progress, "/slide.czi", cleared_index=4)
+    updated = reconcile_progress(chunks, clicks, progress, "/slide.czi", cleared_indexes=4)
 
     assert updated["chunk_index"] == 1
     assert resume_chunk_index(chunks, clicks, updated) == 1
@@ -156,7 +156,7 @@ def test_clearing_an_earlier_tile_keeps_a_later_saved_place():
     progress = new_progress("/slide.czi", chunks[4])
     clicks = {"clicks": [_click(1)]}
 
-    assert reconcile_progress(chunks, clicks, progress, "/slide.czi", cleared_index=1) is progress
+    assert reconcile_progress(chunks, clicks, progress, "/slide.czi", cleared_indexes=1) is progress
 
 
 def test_clearing_the_file_drops_the_saved_place():
@@ -171,3 +171,22 @@ def test_clearing_the_last_point_on_the_leading_tile_drops_progress_when_nothing
     progress = new_progress("/slide.czi", chunks[2])
 
     assert reconcile_progress(chunks, {"clicks": []}, progress, "/slide.czi", 2) is None
+
+
+def test_clearing_a_block_keeps_a_saved_place_outside_that_block():
+    chunks = _chunks()
+    progress = new_progress("/slide.czi", chunks[4])
+    clicks = {"clicks": [_click(1)]}
+
+    assert reconcile_progress(chunks, clicks, progress, "/slide.czi", {0, 1, 2}) is progress
+
+
+def test_clearing_a_block_moves_progress_when_the_saved_place_is_inside_it():
+    chunks = _chunks()
+    progress = new_progress("/slide.czi", chunks[2])
+    clicks = {"clicks": [_click(4)]}
+
+    updated = reconcile_progress(chunks, clicks, progress, "/slide.czi", {0, 1, 2})
+
+    assert updated["chunk_index"] == 4
+    assert resume_chunk_index(chunks, clicks, updated) == 4

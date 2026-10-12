@@ -2,6 +2,7 @@
 
 import json
 import os
+from collections.abc import Collection
 
 
 PROGRESS_FILENAME = "progress.json"
@@ -97,22 +98,34 @@ def reconcile_progress(
     clicks: dict,
     progress: dict | None,
     source: str,
-    cleared_index: int | None,
+    cleared_indexes: int | Collection[int] | None,
 ) -> dict | None:
     """Progress to keep after points were removed.
 
-    ``cleared_index`` is the tile that lost points. None means every point in
-    the file was cleared, which drops the saved place. A saved place on a
-    different tile is kept. Otherwise the place becomes the furthest remaining
-    click, or None when no click remains.
+    ``cleared_indexes`` is the tile, or the tiles, that lost points. None means
+    every point in the file was cleared, which drops the saved place. A saved
+    place outside that set is kept. Otherwise the place becomes the furthest
+    remaining click, or None when no click remains.
     """
+    cleared = _cleared_set(cleared_indexes)
     click_index = resume_chunk_index(chunks, clicks, None)
     saved_index = resume_chunk_index(chunks, {"clicks": []}, progress)
-    if cleared_index is not None and saved_index is not None and saved_index != cleared_index:
+    if cleared is not None and saved_index is not None and saved_index not in cleared:
         return progress
     if click_index is None:
         return None
     return new_progress(source, chunks[click_index])
+
+
+def _cleared_set(cleared_indexes: int | Collection[int] | None) -> set[int] | None:
+    """Indexes whose points were removed. None means the whole file."""
+    if cleared_indexes is None:
+        return None
+    if isinstance(cleared_indexes, bool):
+        raise TypeError("cleared indexes must be integers")
+    if isinstance(cleared_indexes, int):
+        return {cleared_indexes}
+    return {int(index) for index in cleared_indexes}
 
 
 def _match_location(chunks: list[dict], location: dict) -> int | None:

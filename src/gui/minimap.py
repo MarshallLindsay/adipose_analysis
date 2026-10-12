@@ -1,4 +1,4 @@
-"""The 3x3 of tiles around the one on screen, mapped onto the slide overview."""
+"""Map layer-0 chunks and their neighborhoods onto the slide overview."""
 
 import math
 

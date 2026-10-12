@@ -90,35 +90,48 @@ def _tissue():
     return image
 
 
-def _window(tmp_path, read):
+def _line_chunks(columns):
+    return [
+        {
+            "index": column,
+            "row": 0,
+            "column": column,
+            "division": "stride",
+            "roi": {"x": column * 10, "y": 0, "width": 10, "height": 10},
+        }
+        for column in range(columns)
+    ]
+
+
+def _window(tmp_path, read, columns=4):
     QApplication.instance() or QApplication([])
     window = MainWindow(results_dir=str(tmp_path))
     source = os.path.join(tmp_path, "slide.czi")
     window._output_dir = str(tmp_path)
-    window._chunks = [_chunk(index, row=0, column=index) for index in range(3)]
+    window._chunks = _line_chunks(columns)
     window._tile_errors = new_tile_errors(source)
     window._clicks = {"source": source, "clicks": []}
     window._czidoc = object()
     window._pixel_type = None
     window._region_points = [
-        {"image_x": -194416, "image_y": 18357},
-        {"image_x": -192976, "image_y": 18357},
-        {"image_x": -193696, "image_y": 19437},
+        {"image_x": 0, "image_y": 0},
+        {"image_x": columns * 10, "image_y": 0},
+        {"image_x": columns * 5, "image_y": 10},
     ]
     window._read_chunk = read
     return window
 
 
-def test_navigation_skips_a_corrupt_tile_and_shows_the_error_count(tmp_path):
+def test_navigation_keeps_a_block_when_one_cell_is_corrupt(tmp_path):
     def read(index):
         if index == 1:
             raise RuntimeError("corrupt tile")
         return _tissue()
 
     window = _window(tmp_path, read)
-    assert window._advance(0, 1) is True
+    assert window._advance(-1, 1) is True
 
-    assert window._chunk_index == 2
+    assert window._chunk_index == 0
     assert window._error_count.text() == "Errors: 1"
     document = load_tile_errors(tile_errors_path(tmp_path), os.path.join(tmp_path, "slide.czi"))
     assert document["errors"][0]["chunk_index"] == 1
@@ -126,37 +139,55 @@ def test_navigation_skips_a_corrupt_tile_and_shows_the_error_count(tmp_path):
     assert document["errors"][0]["column"] == 1
     assert document["errors"][0]["error"] == "RuntimeError: corrupt tile"
 
-    assert window._advance(2, -1) is True
+    assert window._advance(0, -1) is False
     assert window._chunk_index == 0
     assert window._error_count.text() == "Errors: 1"
     assert len(load_tile_errors(tile_errors_path(tmp_path), "slide.czi")["errors"]) == 1
 
 
-def test_a_saved_tile_that_fails_to_load_is_skipped_in_both_directions(tmp_path):
+def test_a_block_whose_cells_all_fail_is_skipped(tmp_path):
     def read(index):
-        if index == 1:
+        if index < 3:
             raise RuntimeError("corrupt tile")
-        if index == 2:
-            return np.zeros((4, 4), dtype=np.uint8)
         return _tissue()
 
     window = _window(tmp_path, read)
-    assert window._show_saved_tile(1) is True
+    assert window._advance(-1, 1) is True
+
+    assert window._chunk_index == 3
+    document = load_tile_errors(tile_errors_path(tmp_path), "slide.czi")
+    assert [item["chunk_index"] for item in document["errors"]] == [0, 1, 2]
+    assert document["errors"][0]["error"] == "RuntimeError: corrupt tile"
+
+
+def test_a_saved_block_that_fails_to_load_is_skipped_in_both_directions(tmp_path):
+    def read(index):
+        if 3 <= index <= 5:
+            raise RuntimeError("corrupt tile")
+        if index >= 6:
+            return np.zeros((4, 4), dtype=np.uint8)
+        return _tissue()
+
+    window = _window(tmp_path, read, columns=9)
+    assert window._show_saved_tile(4) is True
     assert window._chunk_index == 0
-    assert window._error_count.text() == "Errors: 1"
+    document = load_tile_errors(tile_errors_path(tmp_path), "slide.czi")
+    assert [item["chunk_index"] for item in document["errors"]] == [3, 4, 5]
+    assert window._error_count.text() == "Errors: 3"
 
 
-def test_a_tile_that_cannot_be_shown_is_skipped(tmp_path):
+def test_a_block_that_cannot_be_shown_is_skipped(tmp_path):
     window = _window(tmp_path, lambda _index: _tissue())
 
-    def show(array, index):
-        if index == 0:
+    def show(members, _pasted):
+        anchor = min(int(chunk["index"]) for chunk in members)
+        if anchor == 0:
             raise ValueError("cannot display")
-        window._chunk_index = index
+        window._chunk_index = anchor
 
-    window._show_chunk = show
+    window._show_block = show
     assert window._advance(-1, 1) is True
-    assert window._chunk_index == 1
+    assert window._chunk_index == 3
     assert window._error_count.text() == "Errors: 1"
     document = load_tile_errors(tile_errors_path(tmp_path), "slide.czi")
     assert document["errors"][0]["error"] == "ValueError: cannot display"

@@ -25,6 +25,18 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from gui.blocks import (
+    block_anchor,
+    block_bounds,
+    block_containing,
+    block_key,
+    block_list_index,
+    block_neighborhood,
+    chunk_local_point,
+    compose_block,
+    group_blocks,
+    pasted_members,
+)
 from gui.clicks import (
     clear_chunk_clicks,
     clear_file_clicks,
@@ -36,7 +48,7 @@ from gui.clicks import (
     save_clicks,
 )
 from gui.file_progress import file_progress, place_from_chunks, place_percent
-from gui.minimap import chunk_at_point, neighbor_chunks, overview_crop
+from gui.minimap import chunk_at_point, overview_crop
 from gui.progress import (
     forward_progress,
     load_progress,
@@ -80,6 +92,7 @@ from utils import (
 
 DIVISION = "stride"
 DOT_RADIUS = 8
+CLICK_RADIUS = 12
 DOT_COLOR = QColor(220, 30, 30)
 CLICK_OVERVIEW_RADIUS = 3
 PROGRESS_ROLE = Qt.ItemDataRole.UserRole + 1
@@ -93,7 +106,7 @@ MINIMAP_EDGE = QColor(30, 30, 30)
 
 
 class ChunkView(QGraphicsView):
-    """A fitted chunk image. Clicks are reported in that image's pixel space."""
+    """A fitted image. Clicks are reported in that image's pixel space."""
 
     clicked = Signal(float, float)
     remove_clicked = Signal(float, float)
@@ -123,23 +136,23 @@ class ChunkView(QGraphicsView):
         """Draw a dot on the registered pixel. The underlying image is unchanged."""
         if self._pixmap_item is None:
             return
-        self._place_dot(chunk_x + 0.5, chunk_y + 0.5)
+        self._place_dot(chunk_x + 0.5, chunk_y + 0.5, CLICK_RADIUS)
         self._lock_scene_to_image()
 
     def set_dots(self, points) -> None:
         """Replace every dot. The underlying image is unchanged."""
         centers = [(chunk_x + 0.5, chunk_y + 0.5) for chunk_x, chunk_y in points]
-        self._replace_overlay(centers, None)
+        self._replace_overlay(centers, None, dot_radius=CLICK_RADIUS)
 
     def set_region_overlay(self, points, polygon, click_points=None) -> None:
         """Draw saved clicks, region vertices, and, once there are three, the polygon."""
         self._replace_overlay(points, polygon, click_points)
 
-    def set_minimap_overlay(self, rects, current, crosses) -> None:
-        """Draw neighbor tiles, a stronger current tile, and click crosses.
+    def set_minimap_overlay(self, rects, current_rects, crosses) -> None:
+        """Draw neighbor tiles, the current block, and click crosses.
 
-        Rectangles and crosses are in this image's pixel space. ``current`` is
-        drawn over the thinner neighbor rectangles.
+        Rectangles and crosses are in this image's pixel space. Each rectangle
+        in ``current_rects`` is drawn over the thinner neighbor rectangles.
         """
         if self._pixmap_item is None:
             return
@@ -148,13 +161,13 @@ class ChunkView(QGraphicsView):
                 self.scene().removeItem(item)
         for rect in rects:
             self._place_tile_rect(rect, current=False)
-        if current is not None:
-            self._place_tile_rect(current, current=True)
+        for rect in current_rects:
+            self._place_tile_rect(rect, current=True)
         for center_x, center_y in crosses:
             self._place_cross(center_x, center_y)
         self._lock_scene_to_image()
 
-    def _replace_overlay(self, points, polygon, click_points=None) -> None:
+    def _replace_overlay(self, points, polygon, click_points=None, dot_radius=DOT_RADIUS) -> None:
         if self._pixmap_item is None:
             return
         for item in list(self.scene().items()):
@@ -165,7 +178,7 @@ class ChunkView(QGraphicsView):
         for center_x, center_y in click_points or []:
             self._place_cross(center_x, center_y)
         for center_x, center_y in points:
-            self._place_dot(center_x, center_y)
+            self._place_dot(center_x, center_y, dot_radius)
         self._lock_scene_to_image()
 
     def _place_polygon(self, points) -> None:
@@ -175,12 +188,12 @@ class ChunkView(QGraphicsView):
         pen.setCosmetic(True)
         self.scene().addPolygon(polygon, pen, QBrush(REGION_FILL))
 
-    def _place_dot(self, center_x: float, center_y: float) -> None:
+    def _place_dot(self, center_x: float, center_y: float, radius: float = DOT_RADIUS) -> None:
         self.scene().addEllipse(
-            center_x - DOT_RADIUS,
-            center_y - DOT_RADIUS,
-            DOT_RADIUS * 2,
-            DOT_RADIUS * 2,
+            center_x - radius,
+            center_y - radius,
+            radius * 2,
+            radius * 2,
             QPen(DOT_COLOR),
             QBrush(DOT_COLOR),
         )
@@ -325,6 +338,8 @@ class MainWindow(QMainWindow):
         self._overview_image = None
         self._minimap_crop = None
         self._region_points = []
+        self._pasted_chunks = []
+        self._block_origin = None
 
         self.setWindowTitle("Adipose analysis")
         self.resize(1200, 800)
@@ -554,70 +569,102 @@ class MainWindow(QMainWindow):
             self._previous.setEnabled(False)
 
     def _show_saved_tile(self, index: int) -> bool:
-        """Show the saved tile. A tile that fails to load is skipped."""
+        """Show the block containing the saved chunk. A block that fails is skipped."""
+        members = block_containing(self._chunks, index)
+        if members is None:
+            return self._advance(index, 1) or self._advance(index, -1)
         self._loading = True
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
-            array = self._load_chunk(index)
+            pasted, any_content = self._decode_block(members)
         finally:
             QApplication.restoreOverrideCursor()
             self._loading = False
-        if array is not None and self._show_loaded(index, array):
+        anchor = int(block_anchor(members)["index"])
+        if any_content and self._present_block(members, pasted):
             return True
-        return self._advance(index, 1) or self._advance(index, -1)
+        return self._advance(anchor, 1) or self._advance(anchor, -1)
 
     def _advance(self, start: int, step: int) -> bool:
-        """Show the next tile that loads and is not background."""
-        index, array = self._find_content(start, step)
-        while index is not None:
-            if self._show_loaded(index, array):
+        """Show the next block that has a cell which loads and is not background."""
+        _block_index, pasted, members = self._find_content(start, step)
+        while members is not None:
+            if self._present_block(members, pasted):
                 return True
-            index, array = self._find_content(index, step)
+            anchor = int(block_anchor(members)["index"])
+            _block_index, pasted, members = self._find_content(anchor, step)
         return False
 
-    def _show_loaded(self, index: int, array) -> bool:
+    def _present_block(self, members: list[dict], pasted: dict) -> bool:
         try:
-            self._show_chunk(array, index)
+            self._show_block(members, pasted)
         except Exception as exc:
-            self._log_tile_error(index, exc)
+            self._log_tile_error(int(block_anchor(members)["index"]), exc)
             return False
         return True
 
     def _find_content(self, start: int, step: int):
-        """Read in one direction until a chunk loads, meets the region, and is not background.
+        """Read in one direction until a block has tissue inside the region.
 
-        Tiles outside the polygon are skipped before they are decoded. Returns
-        ``(index, array)`` for the chunk already decoded. ``(None, None)`` means
-        every candidate in that direction is outside the region, background, or
-        failed to load. A failed load is logged and skipped.
+        Cells outside the polygon are skipped before they are decoded. Returns
+        ``(block_index, pasted, members)`` for the block already decoded.
+        ``(None, None, None)`` means every candidate in that direction is
+        outside the region, background, or failed to load. A failed cell is
+        logged and left blank. A block is skipped only when none of its
+        in-region cells is tissue.
         """
+        blocks = group_blocks(self._chunks)
+        if start < 0:
+            start_block = -1
+        else:
+            start_block = block_list_index(blocks, start)
+            if start_block is None:
+                start_block = -1 if step > 0 else len(blocks)
         cached = {}
 
         def hidden(index: int) -> bool:
-            if not self._chunk_in_region(index):
+            pasted, any_content = self._decode_block(blocks[index])
+            if not any_content:
                 return True
-            array = self._load_chunk(index)
-            if array is None:
-                return True
-            try:
-                background = is_background_image(array)
-            except Exception as exc:
-                self._log_tile_error(index, exc)
-                return True
-            if not background:
-                cached["array"] = array
-            return background
+            cached["pasted"] = pasted
+            cached["members"] = blocks[index]
+            return False
 
         self._loading = True
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
-            index = next_content_index(len(self._chunks), start, step, hidden)
+            index = next_content_index(len(blocks), start_block, step, hidden)
         finally:
             QApplication.restoreOverrideCursor()
             self._loading = False
         if index is None:
-            return None, None
-        return index, cached["array"]
+            return None, None, None
+        return index, cached["pasted"], cached["members"]
+
+    def _decode_block(self, members: list[dict]) -> tuple[dict, bool]:
+        """Load the in-region cells of one block.
+
+        The dict maps a chunk index to its array, including background.
+        The flag is true when at least one of those cells is tissue.
+        """
+        pasted = {}
+        any_content = False
+        for chunk in members:
+            index = int(chunk["index"])
+            if not self._chunk_in_region(index):
+                continue
+            array = self._load_chunk(index)
+            if array is None:
+                continue
+            try:
+                background = is_background_image(array)
+            except Exception as exc:
+                self._log_tile_error(index, exc)
+                continue
+            pasted[index] = array
+            if not background:
+                any_content = True
+        return pasted, any_content
 
     def _load_chunk(self, index: int):
         """Decode one tile. A failure is logged and reported as no array."""
@@ -640,21 +687,27 @@ class MainWindow(QMainWindow):
     def _save_progress_location(self) -> None:
         if self._mode != "tiles" or not self._chunks or self._output_dir is None or self._clicks is None:
             return
-        chunk = self._chunks[self._chunk_index]
+        members = block_containing(self._chunks, self._chunk_index)
+        if not members:
+            return
+        chunk = block_anchor(members)
         document = new_progress(self._clicks["source"], chunk)
         save_progress(progress_path(self._output_dir), document)
         self._progress = document
         self._refresh_open_file_progress()
         self.statusBar().showMessage("Progress saved")
 
-    def _on_image_click(self, chunk_x: float, chunk_y: float) -> None:
+    def _on_image_click(self, composite_x: float, composite_y: float) -> None:
         if self._mode == "overview":
-            self._add_region_point(chunk_x, chunk_y)
+            self._add_region_point(composite_x, composite_y)
             return
         if self._mode != "tiles" or not self._chunks or self._output_dir is None or self._clicks is None:
             return
-        chunk = self._chunks[self._chunk_index]
-        record = record_click(chunk, chunk_x, chunk_y)
+        hit = self._hit_chunk(composite_x, composite_y)
+        if hit is None:
+            return
+        chunk, local_x, local_y = hit
+        record = record_click(chunk, local_x, local_y)
         if record is None:
             return
         updated = forward_progress(
@@ -669,31 +722,35 @@ class MainWindow(QMainWindow):
         if updated is not None:
             save_progress(progress_path(self._output_dir), updated)
             self._progress = updated
-        self._view.add_dot(record["chunk_x"], record["chunk_y"])
+        dot_x, dot_y = self._composite_pixel(chunk, record["chunk_x"], record["chunk_y"])
+        self._view.add_dot(dot_x, dot_y)
         self._refresh_click_count()
         self._refresh_open_file_progress()
         self._refresh_minimap()
 
-    def _on_image_remove(self, chunk_x: float, chunk_y: float) -> None:
+    def _on_image_remove(self, composite_x: float, composite_y: float) -> None:
         if self._mode == "overview":
-            self._remove_region_point(chunk_x, chunk_y)
+            self._remove_region_point(composite_x, composite_y)
             return
         if self._mode != "tiles" or not self._chunks or self._output_dir is None or self._clicks is None:
             return
-        chunk = self._chunks[self._chunk_index]
+        hit = self._hit_chunk(composite_x, composite_y)
+        if hit is None:
+            return
+        chunk, local_x, local_y = hit
         index = index_of_click_at(
             self._clicks,
             chunk["index"],
             chunk["division"],
-            chunk_x,
-            chunk_y,
-            DOT_RADIUS,
+            local_x,
+            local_y,
+            CLICK_RADIUS,
         )
         if index is None:
             return
         del self._clicks["clicks"][index]
         save_clicks(clicks_path(self._output_dir), self._clicks)
-        self._view.set_dots(self._dot_points(chunk))
+        self._view.set_dots(self._block_dot_points())
         self._refresh_click_count()
         self._reconcile_saved_progress(chunk["index"])
         self._refresh_minimap()
@@ -701,13 +758,17 @@ class MainWindow(QMainWindow):
     def _clear_tile_points(self) -> None:
         if self._mode != "tiles" or not self._chunks or self._output_dir is None or self._clicks is None:
             return
-        chunk = self._chunks[self._chunk_index]
-        removed = clear_chunk_clicks(self._clicks, chunk["index"], chunk["division"])
+        members = block_containing(self._chunks, self._chunk_index) or []
+        removed = 0
+        cleared = []
+        for chunk in members:
+            removed += clear_chunk_clicks(self._clicks, chunk["index"], chunk["division"])
+            cleared.append(int(chunk["index"]))
         save_clicks(clicks_path(self._output_dir), self._clicks)
         self._view.set_dots([])
         self._refresh_click_count()
         if removed:
-            self._reconcile_saved_progress(chunk["index"])
+            self._reconcile_saved_progress(cleared)
         else:
             self._refresh_open_file_progress()
         self._refresh_minimap()
@@ -734,14 +795,14 @@ class MainWindow(QMainWindow):
             self._refresh_open_file_progress()
         self._refresh_minimap()
 
-    def _reconcile_saved_progress(self, cleared_index: int | None) -> None:
+    def _reconcile_saved_progress(self, cleared_indexes) -> None:
         """Move the saved place back when the points that held it are gone."""
         updated = reconcile_progress(
             self._chunks,
             self._clicks,
             self._progress,
             self._clicks["source"],
-            cleared_index,
+            cleared_indexes,
         )
         self._apply_progress(updated)
 
@@ -824,19 +885,30 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Could not read CZI", str(exc))
 
     def _begin_tiles(self) -> bool:
-        """Show the saved tile when it still meets the region, otherwise the first one."""
+        """Show the saved chunk's block when that block meets the region."""
         resume = resume_chunk_index(self._chunks, self._clicks, self._progress)
-        if resume is not None and self._chunk_in_region(resume):
+        if resume is not None and self._block_meets_region(resume):
             return self._show_saved_tile(resume)
         return self._advance(-1, 1)
+
+    def _block_meets_region(self, chunk_index: int) -> bool:
+        members = block_containing(self._chunks, chunk_index)
+        if not members:
+            return False
+        return any(self._chunk_in_region(int(member["index"])) for member in members)
 
     def _chunk_in_region(self, index: int) -> bool:
         return roi_intersects_polygon(self._chunks[index]["roi"], self._region_points)
 
-    def _has_region_tile(self, start: int, step: int) -> bool:
-        index = start + step
-        while 0 <= index < len(self._chunks):
-            if self._chunk_in_region(index):
+    def _has_region_block(self, anchor: int, step: int) -> bool:
+        """True when another block in that direction still meets the polygon."""
+        blocks = group_blocks(self._chunks)
+        found = block_list_index(blocks, anchor)
+        if found is None:
+            return False
+        index = found + step
+        while 0 <= index < len(blocks):
+            if any(self._chunk_in_region(int(member["index"])) for member in blocks[index]):
                 return True
             index += step
         return False
@@ -852,6 +924,8 @@ class MainWindow(QMainWindow):
             QApplication.restoreOverrideCursor()
         self._overview_image = display
         self._overview_size = (int(display.shape[1]), int(display.shape[0]))
+        self._pasted_chunks = []
+        self._block_origin = None
         self._mode = "overview"
         self._view.show_array(display)
         self._chunk_label.setText(self._overview_label())
@@ -907,49 +981,83 @@ class MainWindow(QMainWindow):
             "height": bounds["y_end"] - bounds["y_start"],
         }
 
-    def _dot_points(self, chunk: dict) -> list[tuple[int, int]]:
-        return [
-            (click["chunk_x"], click["chunk_y"])
-            for click in clicks_for_chunk(self._clicks, chunk["index"], chunk["division"])
-        ]
+    def _hit_chunk(self, composite_x: float, composite_y: float):
+        """Pasted chunk and chunk-local point under a composite click, or None."""
+        if self._block_origin is None or not self._pasted_chunks:
+            return None
+        origin_x, origin_y = self._block_origin
+        return chunk_local_point(
+            self._pasted_chunks,
+            origin_x,
+            origin_y,
+            composite_x,
+            composite_y,
+        )
 
-    def _show_chunk(self, array, index: int) -> None:
-        total = len(self._chunks)
-        if total == 0 or self._czidoc is None:
+    def _composite_pixel(self, chunk: dict, chunk_x: int, chunk_y: int) -> tuple[int, int]:
+        """Chunk pixel as a pixel of the stitched block."""
+        origin_x, origin_y = self._block_origin
+        return (
+            int(chunk["roi"]["x"]) - origin_x + int(chunk_x),
+            int(chunk["roi"]["y"]) - origin_y + int(chunk_y),
+        )
+
+    def _block_dot_points(self) -> list[tuple[int, int]]:
+        """Saved clicks on the pasted cells, in composite pixels."""
+        if self._clicks is None or self._block_origin is None:
+            return []
+        points = []
+        for chunk in self._pasted_chunks:
+            for click in clicks_for_chunk(self._clicks, chunk["index"], chunk["division"]):
+                points.append(self._composite_pixel(chunk, click["chunk_x"], click["chunk_y"]))
+        return points
+
+    def _show_block(self, members: list[dict], pasted: dict) -> None:
+        """Show one stitched block. ``_chunk_index`` becomes the block anchor."""
+        if not members or self._czidoc is None:
             self._view.clear_image()
             self._position.setText("")
             self._chunk_label.setText("")
+            self._pasted_chunks = []
+            self._block_origin = None
             self._set_navigation_enabled(False)
             self._set_point_actions_enabled(False)
             self._return_button.setEnabled(False)
             self._hide_minimap()
             return
 
-        chunk = self._chunks[index]
-        self._view.show_array(image_for_display(array, self._pixel_type))
+        origin_x, origin_y, width, height = block_bounds(members)
+        array = compose_block(members, pasted)
+        display = image_for_display(array, self._pixel_type)
+        shown = pasted_members(members, pasted)
+        anchor = block_anchor(members)
+        rows = [int(chunk["row"]) for chunk in members]
+        columns = [int(chunk["column"]) for chunk in members]
+        max_row = max(int(item["row"]) for item in self._chunks)
+        max_column = max(int(item["column"]) for item in self._chunks)
+        self._pasted_chunks = shown
+        self._block_origin = (origin_x, origin_y)
+        self._view.show_array(display)
         self._mode = "tiles"
-        self._chunk_index = index
-        self._view.set_dots(self._dot_points(chunk))
-
-        roi = chunk["roi"]
-        max_row = max(item["row"] for item in self._chunks)
-        max_column = max(item["column"] for item in self._chunks)
+        self._chunk_index = int(anchor["index"])
+        self._view.set_dots(self._block_dot_points())
         self._position.setText(
-            f"Row : {chunk['row']}/{max_row}    Column : {chunk['column']}/{max_column}"
+            f"Rows : {min(rows)}\u2013{max(rows)}/{max_row}    "
+            f"Columns : {min(columns)}\u2013{max(columns)}/{max_column}"
         )
         self._chunk_label.setText(
-            f"r{chunk['row']} c{chunk['column']}  "
-            f"({roi['x']}, {roi['y']}, {roi['width']}x{roi['height']})"
+            f"r{min(rows)}\u2013{max(rows)} c{min(columns)}\u2013{max(columns)}  "
+            f"({origin_x}, {origin_y}, {width}x{height})"
         )
-        self._previous.setEnabled(self._has_region_tile(index, -1))
-        self._next.setEnabled(self._has_region_tile(index, 1))
+        self._previous.setEnabled(self._has_region_block(self._chunk_index, -1))
+        self._next.setEnabled(self._has_region_block(self._chunk_index, 1))
         self._set_point_actions_enabled(True)
         self._set_region_actions_enabled(False)
         self._return_button.setEnabled(True)
         self._refresh_minimap()
 
     def _on_minimap_click(self, local_x: float, local_y: float) -> None:
-        """Open the neighbor tile under a click on the minimap."""
+        """Open the block under a click on the minimap."""
         if self._loading or self._mode != "tiles" or self._minimap_crop is None:
             return
         if self._bounds is None or self._overview_size is None or not self._chunks:
@@ -965,30 +1073,44 @@ class MainWindow(QMainWindow):
             overview_width,
             overview_height,
         )
-        current = self._chunks[self._chunk_index]
+        current = block_containing(self._chunks, self._chunk_index)
+        if not current:
+            return
+        anchor = block_anchor(current)
+        block_row, block_column = block_key(anchor)
         target = chunk_at_point(
-            neighbor_chunks(self._chunks, current["row"], current["column"]),
+            block_neighborhood(self._chunks, block_row, block_column),
             image_x,
             image_y,
         )
-        if target is None or target["index"] == self._chunk_index:
+        if target is None:
             return
-        self._jump_to_chunk(target["index"])
+        target_members = block_containing(self._chunks, target["index"])
+        if not target_members:
+            return
+        target_anchor = int(block_anchor(target_members)["index"])
+        if target_anchor == self._chunk_index:
+            return
+        self._jump_to_block(target_anchor)
 
-    def _jump_to_chunk(self, index: int) -> None:
-        """Show one tile directly. A failed read leaves the current tile in place."""
+    def _jump_to_block(self, anchor: int) -> None:
+        """Show one block directly. A failed read leaves the current block in place."""
+        members = block_containing(self._chunks, anchor)
+        if not members:
+            self.statusBar().showMessage("Could not open that tile")
+            return
         self._loading = True
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
-            array = self._load_chunk(index)
+            pasted, _any_content = self._decode_block(members)
         finally:
             QApplication.restoreOverrideCursor()
             self._loading = False
-        if array is None or not self._show_loaded(index, array):
+        if not pasted or not self._present_block(members, pasted):
             self.statusBar().showMessage("Could not open that tile")
 
     def _refresh_minimap(self) -> None:
-        """Redraw the neighborhood from the cached overview. The chunk image is not reloaded."""
+        """Redraw the neighboring blocks from the cached overview."""
         if (
             self._mode != "tiles"
             or self._overview_image is None
@@ -998,8 +1120,12 @@ class MainWindow(QMainWindow):
         ):
             self._hide_minimap()
             return
-        current = self._chunks[self._chunk_index]
-        neighbors = neighbor_chunks(self._chunks, current["row"], current["column"])
+        members = block_containing(self._chunks, self._chunk_index)
+        if not members:
+            self._hide_minimap()
+            return
+        block_row, block_column = block_key(block_anchor(members))
+        neighbors = block_neighborhood(self._chunks, block_row, block_column)
         if not neighbors:
             self._hide_minimap()
             return
@@ -1018,7 +1144,7 @@ class MainWindow(QMainWindow):
         self._minimap.show_array(image[top : top + height, left : left + width])
         self._minimap.set_minimap_overlay(
             [self._roi_crop_rect(item["roi"]) for item in neighbors],
-            self._roi_crop_rect(current["roi"]),
+            [self._roi_crop_rect(item["roi"]) for item in members],
             self._minimap_crosses(neighbors),
         )
         self._minimap.setVisible(True)
@@ -1084,6 +1210,8 @@ class MainWindow(QMainWindow):
         self._overview_image = None
         self._minimap_crop = None
         self._region_points = []
+        self._pasted_chunks = []
+        self._block_origin = None
         self._view.clear_image()
         self._hide_minimap()
         self._chunk_label.setText("")
