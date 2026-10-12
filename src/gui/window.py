@@ -36,6 +36,7 @@ from gui.clicks import (
     save_clicks,
 )
 from gui.file_progress import file_progress, place_from_chunks, place_percent
+from gui.minimap import chunk_at_point, neighbor_chunks, overview_crop
 from gui.progress import (
     forward_progress,
     load_progress,
@@ -87,6 +88,8 @@ BAR_GAP = 4
 BAR_COLOR = QColor(36, 120, 190)
 REGION_FILL = QColor(36, 120, 190, 80)
 REGION_EDGE = QColor(20, 90, 160)
+MINIMAP_SIDE = 220
+MINIMAP_EDGE = QColor(30, 30, 30)
 
 
 class ChunkView(QGraphicsView):
@@ -132,6 +135,25 @@ class ChunkView(QGraphicsView):
         """Draw saved clicks, region vertices, and, once there are three, the polygon."""
         self._replace_overlay(points, polygon, click_points)
 
+    def set_minimap_overlay(self, rects, current, crosses) -> None:
+        """Draw neighbor tiles, a stronger current tile, and click crosses.
+
+        Rectangles and crosses are in this image's pixel space. ``current`` is
+        drawn over the thinner neighbor rectangles.
+        """
+        if self._pixmap_item is None:
+            return
+        for item in list(self.scene().items()):
+            if item is not self._pixmap_item:
+                self.scene().removeItem(item)
+        for rect in rects:
+            self._place_tile_rect(rect, current=False)
+        if current is not None:
+            self._place_tile_rect(current, current=True)
+        for center_x, center_y in crosses:
+            self._place_cross(center_x, center_y)
+        self._lock_scene_to_image()
+
     def _replace_overlay(self, points, polygon, click_points=None) -> None:
         if self._pixmap_item is None:
             return
@@ -162,6 +184,15 @@ class ChunkView(QGraphicsView):
             QPen(DOT_COLOR),
             QBrush(DOT_COLOR),
         )
+
+    def _place_tile_rect(self, rect, current: bool) -> None:
+        left, top, width, height = rect
+        if width <= 0 or height <= 0:
+            return
+        pen = QPen(REGION_EDGE if current else MINIMAP_EDGE)
+        pen.setWidthF(2.5 if current else 1)
+        pen.setCosmetic(True)
+        self.scene().addRect(left, top, width, height, pen, QBrush(Qt.BrushStyle.NoBrush))
 
     def _place_cross(self, center_x: float, center_y: float) -> None:
         """A red X centered on one saved click, smaller than a region vertex."""
@@ -291,6 +322,8 @@ class MainWindow(QMainWindow):
         self._bounds = None
         self._overview_zoom = None
         self._overview_size = None
+        self._overview_image = None
+        self._minimap_crop = None
         self._region_points = []
 
         self.setWindowTitle("Adipose analysis")
@@ -320,6 +353,10 @@ class MainWindow(QMainWindow):
         self._view = ChunkView()
         self._view.clicked.connect(self._on_image_click)
         self._view.remove_clicked.connect(self._on_image_remove)
+        self._minimap = ChunkView()
+        self._minimap.setFixedSize(MINIMAP_SIDE, MINIMAP_SIDE)
+        self._minimap.setVisible(False)
+        self._minimap.clicked.connect(self._on_minimap_click)
 
         self._previous = QPushButton("Previous")
         self._previous.clicked.connect(self._show_previous)
@@ -357,8 +394,13 @@ class MainWindow(QMainWindow):
         view_column = QWidget()
         view_layout = QVBoxLayout(view_column)
         view_layout.setContentsMargins(0, 0, 0, 0)
+        image_row = QHBoxLayout()
+        image_row.setContentsMargins(0, 0, 0, 0)
+        image_row.addWidget(self._view, stretch=1)
+        image_row.addWidget(self._minimap, alignment=Qt.AlignmentFlag.AlignTop)
+
         view_layout.addWidget(self._chunk_label)
-        view_layout.addWidget(self._view, stretch=1)
+        view_layout.addLayout(image_row, stretch=1)
 
         splitter = QSplitter()
         splitter.addWidget(self._file_list)
@@ -630,6 +672,7 @@ class MainWindow(QMainWindow):
         self._view.add_dot(record["chunk_x"], record["chunk_y"])
         self._refresh_click_count()
         self._refresh_open_file_progress()
+        self._refresh_minimap()
 
     def _on_image_remove(self, chunk_x: float, chunk_y: float) -> None:
         if self._mode == "overview":
@@ -653,6 +696,7 @@ class MainWindow(QMainWindow):
         self._view.set_dots(self._dot_points(chunk))
         self._refresh_click_count()
         self._reconcile_saved_progress(chunk["index"])
+        self._refresh_minimap()
 
     def _clear_tile_points(self) -> None:
         if self._mode != "tiles" or not self._chunks or self._output_dir is None or self._clicks is None:
@@ -666,6 +710,7 @@ class MainWindow(QMainWindow):
             self._reconcile_saved_progress(chunk["index"])
         else:
             self._refresh_open_file_progress()
+        self._refresh_minimap()
 
     def _clear_file_points(self) -> None:
         if self._mode != "tiles" or not self._chunks or self._output_dir is None or self._clicks is None:
@@ -687,6 +732,7 @@ class MainWindow(QMainWindow):
             self._reconcile_saved_progress(None)
         else:
             self._refresh_open_file_progress()
+        self._refresh_minimap()
 
     def _reconcile_saved_progress(self, cleared_index: int | None) -> None:
         """Move the saved place back when the points that held it are gone."""
@@ -804,12 +850,14 @@ class MainWindow(QMainWindow):
             display = image_for_display(array, self._pixel_type)
         finally:
             QApplication.restoreOverrideCursor()
+        self._overview_image = display
         self._overview_size = (int(display.shape[1]), int(display.shape[0]))
         self._mode = "overview"
         self._view.show_array(display)
         self._chunk_label.setText(self._overview_label())
         self._set_navigation_enabled(False)
         self._set_point_actions_enabled(False)
+        self._hide_minimap()
         self._refresh_region_overlay()
 
     def _refresh_region_overlay(self) -> None:
@@ -874,6 +922,7 @@ class MainWindow(QMainWindow):
             self._set_navigation_enabled(False)
             self._set_point_actions_enabled(False)
             self._return_button.setEnabled(False)
+            self._hide_minimap()
             return
 
         chunk = self._chunks[index]
@@ -897,6 +946,113 @@ class MainWindow(QMainWindow):
         self._set_point_actions_enabled(True)
         self._set_region_actions_enabled(False)
         self._return_button.setEnabled(True)
+        self._refresh_minimap()
+
+    def _on_minimap_click(self, local_x: float, local_y: float) -> None:
+        """Open the neighbor tile under a click on the minimap."""
+        if self._loading or self._mode != "tiles" or self._minimap_crop is None:
+            return
+        if self._bounds is None or self._overview_size is None or not self._chunks:
+            return
+        left, top, width, height = self._minimap_crop
+        if not (0 <= local_x < width and 0 <= local_y < height):
+            return
+        overview_width, overview_height = self._overview_size
+        image_x, image_y = overview_point_to_layer0(
+            left + local_x,
+            top + local_y,
+            self._bounds,
+            overview_width,
+            overview_height,
+        )
+        current = self._chunks[self._chunk_index]
+        target = chunk_at_point(
+            neighbor_chunks(self._chunks, current["row"], current["column"]),
+            image_x,
+            image_y,
+        )
+        if target is None or target["index"] == self._chunk_index:
+            return
+        self._jump_to_chunk(target["index"])
+
+    def _jump_to_chunk(self, index: int) -> None:
+        """Show one tile directly. A failed read leaves the current tile in place."""
+        self._loading = True
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            array = self._load_chunk(index)
+        finally:
+            QApplication.restoreOverrideCursor()
+            self._loading = False
+        if array is None or not self._show_loaded(index, array):
+            self.statusBar().showMessage("Could not open that tile")
+
+    def _refresh_minimap(self) -> None:
+        """Redraw the neighborhood from the cached overview. The chunk image is not reloaded."""
+        if (
+            self._mode != "tiles"
+            or self._overview_image is None
+            or self._overview_size is None
+            or self._bounds is None
+            or not self._chunks
+        ):
+            self._hide_minimap()
+            return
+        current = self._chunks[self._chunk_index]
+        neighbors = neighbor_chunks(self._chunks, current["row"], current["column"])
+        if not neighbors:
+            self._hide_minimap()
+            return
+        left, top, width, height = overview_crop(self._bounds, self._overview_size, neighbors)
+        image = self._overview_image
+        limit_height, limit_width = image.shape[:2]
+        if left >= limit_width or top >= limit_height:
+            self._hide_minimap()
+            return
+        width = min(width, limit_width - left)
+        height = min(height, limit_height - top)
+        if width <= 0 or height <= 0:
+            self._hide_minimap()
+            return
+        self._minimap_crop = (left, top, width, height)
+        self._minimap.show_array(image[top : top + height, left : left + width])
+        self._minimap.set_minimap_overlay(
+            [self._roi_crop_rect(item["roi"]) for item in neighbors],
+            self._roi_crop_rect(current["roi"]),
+            self._minimap_crosses(neighbors),
+        )
+        self._minimap.setVisible(True)
+
+    def _hide_minimap(self) -> None:
+        self._minimap_crop = None
+        self._minimap.clear_image()
+        self._minimap.setVisible(False)
+
+    def _roi_crop_rect(self, roi: dict) -> tuple[float, float, float, float]:
+        """One tile's rectangle in minimap pixels."""
+        x0, y0 = self._crop_local(roi["x"], roi["y"])
+        x1, y1 = self._crop_local(roi["x"] + roi["width"], roi["y"] + roi["height"])
+        left, right = min(x0, x1), max(x0, x1)
+        top, bottom = min(y0, y1), max(y0, y1)
+        return left, top, right - left, bottom - top
+
+    def _crop_local(self, image_x: float, image_y: float) -> tuple[float, float]:
+        overview_width, overview_height = self._overview_size
+        overview_x, overview_y = layer0_point_to_overview(
+            image_x, image_y, self._bounds, overview_width, overview_height
+        )
+        left, top, _, _ = self._minimap_crop
+        return overview_x - left, overview_y - top
+
+    def _minimap_crosses(self, neighbors: list[dict]) -> list[tuple[float, float]]:
+        """Saved clicks in the neighborhood, centered on each layer-0 pixel."""
+        if self._clicks is None:
+            return []
+        points = []
+        for neighbor in neighbors:
+            for click in clicks_for_chunk(self._clicks, neighbor["index"], neighbor["division"]):
+                points.append(self._crop_local(click["image_x"] + 0.5, click["image_y"] + 0.5))
+        return points
 
     def _open_reader(self, path: str) -> None:
         from pylibCZIrw import czi as pyczi
@@ -925,8 +1081,11 @@ class MainWindow(QMainWindow):
         self._bounds = None
         self._overview_zoom = None
         self._overview_size = None
+        self._overview_image = None
+        self._minimap_crop = None
         self._region_points = []
         self._view.clear_image()
+        self._hide_minimap()
         self._chunk_label.setText("")
         self._position.setText("")
         self._set_navigation_enabled(False)
