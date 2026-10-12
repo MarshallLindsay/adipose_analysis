@@ -6,11 +6,11 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import pytest
 from PySide6.QtCore import QPoint, Qt
 from PySide6.QtGui import QColor, QImage, QPainter
-from PySide6.QtWidgets import QApplication, QListWidget, QListWidgetItem
+from PySide6.QtWidgets import QApplication, QListWidget, QListWidgetItem, QMessageBox
 
 from gui.clicks import new_clicks, record_click, save_clicks
 from gui.file_progress import file_progress, place_from_chunks, place_percent
-from gui.progress import new_progress, save_progress, progress_path
+from gui.progress import load_progress, new_progress, save_progress, progress_path
 from gui.window import BAR_COLOR, PROGRESS_ROLE, FileProgressDelegate, MainWindow
 from utils import plan_czi_chunks
 
@@ -190,6 +190,59 @@ def test_open_file_progress_follows_the_furthest_click(tmp_path):
 
     item = window._file_list.item(0)
     assert item.data(PROGRESS_ROLE) == pytest.approx(3 / len(chunks))
+
+
+def test_clearing_tile_points_moves_the_bar_back_to_the_remaining_point(tmp_path):
+    _app()
+    source = os.path.join(tmp_path, "slide.czi")
+    chunks = plan_czi_chunks(_metadata(), division="stride")
+    window = MainWindow(results_dir=str(tmp_path))
+    window._set_file_list([source])
+    window._output_dir = str(tmp_path)
+    window._mode = "tiles"
+    window._chunks = chunks
+    window._chunk_index = 2
+    window._clicks = new_clicks(source)
+    window._clicks["clicks"].extend(
+        [record_click(chunks[0], 1, 1), record_click(chunks[2], 1, 1)]
+    )
+    window._progress = new_progress(source, chunks[2])
+    save_progress(progress_path(tmp_path), window._progress)
+
+    window._clear_tile_points()
+
+    item = window._file_list.item(0)
+    assert item.data(PROGRESS_ROLE) == pytest.approx(1 / len(chunks))
+    assert load_progress(progress_path(tmp_path), source)["chunk_index"] == chunks[0]["index"]
+
+
+def test_clearing_file_points_clears_the_bar(tmp_path, monkeypatch):
+    _app()
+    source = os.path.join(tmp_path, "slide.czi")
+    chunks = plan_czi_chunks(_metadata(), division="stride")
+    window = MainWindow(results_dir=str(tmp_path))
+    window._set_file_list([source])
+    window._output_dir = str(tmp_path)
+    window._mode = "tiles"
+    window._chunks = chunks
+    window._chunk_index = 2
+    window._clicks = new_clicks(source)
+    window._clicks["clicks"].append(record_click(chunks[2], 1, 1))
+    window._progress = new_progress(source, chunks[2])
+    save_progress(progress_path(tmp_path), window._progress)
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *args, **kwargs: QMessageBox.StandardButton.Yes,
+    )
+
+    window._clear_file_points()
+
+    item = window._file_list.item(0)
+    assert item.data(PROGRESS_ROLE) is None
+    assert "Not started" in item.toolTip()
+    assert load_progress(progress_path(tmp_path), source) is None
+    assert window._clicks["clicks"] == []
 
 
 def _blue_pixels(fraction):

@@ -92,6 +92,29 @@ def forward_progress(
     return new_progress(source, chunk)
 
 
+def reconcile_progress(
+    chunks: list[dict],
+    clicks: dict,
+    progress: dict | None,
+    source: str,
+    cleared_index: int | None,
+) -> dict | None:
+    """Progress to keep after points were removed.
+
+    ``cleared_index`` is the tile that lost points. None means every point in
+    the file was cleared, which drops the saved place. A saved place on a
+    different tile is kept. Otherwise the place becomes the furthest remaining
+    click, or None when no click remains.
+    """
+    click_index = resume_chunk_index(chunks, clicks, None)
+    saved_index = resume_chunk_index(chunks, {"clicks": []}, progress)
+    if cleared_index is not None and saved_index is not None and saved_index != cleared_index:
+        return progress
+    if click_index is None:
+        return None
+    return new_progress(source, chunks[click_index])
+
+
 def _match_location(chunks: list[dict], location: dict) -> int | None:
     """List index of the chunk a saved location names."""
     if not isinstance(location, dict):

@@ -100,6 +100,11 @@ def _window(tmp_path, read):
     window._clicks = {"source": source, "clicks": []}
     window._czidoc = object()
     window._pixel_type = None
+    window._region_points = [
+        {"image_x": -194416, "image_y": 18357},
+        {"image_x": -192976, "image_y": 18357},
+        {"image_x": -193696, "image_y": 19437},
+    ]
     window._read_chunk = read
     return window
 

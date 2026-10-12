@@ -9,6 +9,7 @@ from gui.progress import (
     load_progress,
     new_progress,
     progress_path,
+    reconcile_progress,
     resume_chunk_index,
     save_progress,
 )
@@ -137,3 +138,36 @@ def test_resume_finds_a_saved_tile_whose_index_moved():
     chunks = [_chunk(0, row=2, column=3), _chunk(1)]
 
     assert resume_chunk_index(chunks, {"clicks": []}, progress) == 0
+
+
+def test_clearing_the_furthest_tile_moves_progress_back_to_the_remaining_click():
+    chunks = _chunks()
+    progress = new_progress("/slide.czi", chunks[4])
+    clicks = {"clicks": [_click(1)]}
+
+    updated = reconcile_progress(chunks, clicks, progress, "/slide.czi", cleared_index=4)
+
+    assert updated["chunk_index"] == 1
+    assert resume_chunk_index(chunks, clicks, updated) == 1
+
+
+def test_clearing_an_earlier_tile_keeps_a_later_saved_place():
+    chunks = _chunks()
+    progress = new_progress("/slide.czi", chunks[4])
+    clicks = {"clicks": [_click(1)]}
+
+    assert reconcile_progress(chunks, clicks, progress, "/slide.czi", cleared_index=1) is progress
+
+
+def test_clearing_the_file_drops_the_saved_place():
+    chunks = _chunks()
+    progress = new_progress("/slide.czi", chunks[4])
+
+    assert reconcile_progress(chunks, {"clicks": []}, progress, "/slide.czi", None) is None
+
+
+def test_clearing_the_last_point_on_the_leading_tile_drops_progress_when_nothing_remains():
+    chunks = _chunks()
+    progress = new_progress("/slide.czi", chunks[2])
+
+    assert reconcile_progress(chunks, {"clicks": []}, progress, "/slide.czi", 2) is None

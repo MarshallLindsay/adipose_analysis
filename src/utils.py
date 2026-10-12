@@ -1,4 +1,5 @@
 import json
+import math
 import os
 from collections import Counter
 
@@ -886,6 +887,82 @@ def get_czi_layer0_bounds(metadata: dict) -> dict:
         "y_start": int(y_range["start"]),
         "y_end": int(y_range["end"]),
     }
+
+
+OVERVIEW_MAX_EDGE = 3200
+
+
+def _is_pyramid_zoom(zoom: float) -> bool:
+    """True for ``1/2``, ``1/4``, ``1/8``, and the other powers of one half below 1."""
+    if not math.isfinite(zoom) or zoom <= 0 or zoom >= 1:
+        return False
+    steps = math.log2(1.0 / zoom)
+    nearest = round(steps)
+    return nearest >= 1 and math.isclose(steps, nearest, abs_tol=1e-6)
+
+
+def choose_overview_zoom(metadata: dict, max_edge: int = OVERVIEW_MAX_EDGE) -> float:
+    """Largest pyramid zoom whose long side is at most ``max_edge`` pixels.
+
+    Zooms come from ``metadata["subblocks"]["levels"]``. Layer 0 (zoom 1) is
+    never selected. When every coarser level is still larger than ``max_edge``,
+    the smallest pyramid zoom is used.
+    """
+    bounds = get_czi_layer0_bounds(metadata)
+    width = bounds["x_end"] - bounds["x_start"]
+    height = bounds["y_end"] - bounds["y_start"]
+    if width <= 0 or height <= 0:
+        raise ValueError(f"layer-0 canvas must be positive, got {(width, height)}")
+    long_side = max(width, height)
+    zooms = []
+    for level in metadata["subblocks"]["levels"]:
+        zoom = float(level["zoom"])
+        if _is_pyramid_zoom(zoom):
+            zooms.append(zoom)
+    if not zooms:
+        raise ValueError("metadata has no pyramid zoom below 1")
+    fitting = [zoom for zoom in zooms if long_side * zoom <= max_edge]
+    if fitting:
+        return max(fitting)
+    return min(zooms)
+
+
+def overview_point_to_layer0(
+    overview_x: float,
+    overview_y: float,
+    bounds: dict,
+    image_width: int,
+    image_height: int,
+) -> tuple[float, float]:
+    """Map an overview pixel to layer-0 canvas coordinates.
+
+    ``image_width`` and ``image_height`` are the array that was actually
+    returned, so rounding inside the reader does not shift the point.
+    """
+    width = int(bounds["x_end"]) - int(bounds["x_start"])
+    height = int(bounds["y_end"]) - int(bounds["y_start"])
+    if image_width <= 0 or image_height <= 0 or width <= 0 or height <= 0:
+        raise ValueError("overview mapping requires a positive canvas and image")
+    image_x = int(bounds["x_start"]) + float(overview_x) * width / image_width
+    image_y = int(bounds["y_start"]) + float(overview_y) * height / image_height
+    return image_x, image_y
+
+
+def layer0_point_to_overview(
+    image_x: float,
+    image_y: float,
+    bounds: dict,
+    image_width: int,
+    image_height: int,
+) -> tuple[float, float]:
+    """Map a layer-0 canvas point onto the overview image."""
+    width = int(bounds["x_end"]) - int(bounds["x_start"])
+    height = int(bounds["y_end"]) - int(bounds["y_start"])
+    if image_width <= 0 or image_height <= 0 or width <= 0 or height <= 0:
+        raise ValueError("overview mapping requires a positive canvas and image")
+    overview_x = (float(image_x) - int(bounds["x_start"])) * image_width / width
+    overview_y = (float(image_y) - int(bounds["y_start"])) * image_height / height
+    return overview_x, overview_y
 
 
 def _stride_pair(stride) -> tuple[int, int] | None:
