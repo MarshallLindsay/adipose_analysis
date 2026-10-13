@@ -3,7 +3,7 @@
 import math
 import os
 
-from PySide6.QtCore import QPointF, QRect, QSize, Qt, Signal
+from PySide6.QtCore import QPointF, QRect, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QBrush, QColor, QImage, QPainter, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import (
     QApplication,
@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QPushButton,
+    QSlider,
     QSplitter,
     QStyle,
     QStyledItemDelegate,
@@ -25,6 +26,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from gui.adjust import adjust_display
 from gui.blocks import (
     block_anchor,
     block_bounds,
@@ -42,7 +44,6 @@ from gui.clicks import (
     clear_file_clicks,
     clicks_for_chunk,
     clicks_path,
-    index_of_click_at,
     load_clicks,
     record_click,
     save_clicks,
@@ -93,6 +94,7 @@ from utils import (
 DIVISION = "stride"
 DOT_RADIUS = 8
 CLICK_RADIUS = 12
+REMOVE_SCREEN_RADIUS = 20
 DOT_COLOR = QColor(220, 30, 30)
 CLICK_OVERVIEW_RADIUS = 3
 PROGRESS_ROLE = Qt.ItemDataRole.UserRole + 1
@@ -103,6 +105,7 @@ REGION_FILL = QColor(36, 120, 190, 80)
 REGION_EDGE = QColor(20, 90, 160)
 MINIMAP_SIDE = 220
 MINIMAP_EDGE = QColor(30, 30, 30)
+ADJUST_DELAY_MS = 40
 
 
 class ChunkView(QGraphicsView):
@@ -245,6 +248,13 @@ class ChunkView(QGraphicsView):
         if self._pixmap_item is not None and self.width() > 0 and self.height() > 0:
             self.fitInView(self._pixmap_item, Qt.AspectRatioMode.KeepAspectRatio)
 
+    def image_length(self, screen_pixels: float) -> float:
+        """Image pixels covered by a distance measured on screen."""
+        scale = abs(self.transform().m11())
+        if scale <= 0:
+            return float(screen_pixels)
+        return float(screen_pixels) / scale
+
 
 class FileProgressDelegate(QStyledItemDelegate):
     """Filename with a bar for how far the saved place is through that file."""
@@ -340,6 +350,7 @@ class MainWindow(QMainWindow):
         self._region_points = []
         self._pasted_chunks = []
         self._block_origin = None
+        self._tile_display = None
 
         self.setWindowTitle("Adipose analysis")
         self.resize(1200, 800)
@@ -372,6 +383,7 @@ class MainWindow(QMainWindow):
         self._minimap.setFixedSize(MINIMAP_SIDE, MINIMAP_SIDE)
         self._minimap.setVisible(False)
         self._minimap.clicked.connect(self._on_minimap_click)
+        self._adjust_panel = self._build_adjust_panel()
 
         self._previous = QPushButton("Previous")
         self._previous.clicked.connect(self._show_previous)
@@ -412,7 +424,14 @@ class MainWindow(QMainWindow):
         image_row = QHBoxLayout()
         image_row.setContentsMargins(0, 0, 0, 0)
         image_row.addWidget(self._view, stretch=1)
-        image_row.addWidget(self._minimap, alignment=Qt.AlignmentFlag.AlignTop)
+        self._side_column = QWidget()
+        side_layout = QVBoxLayout(self._side_column)
+        side_layout.setContentsMargins(0, 0, 0, 0)
+        side_layout.setSpacing(0)
+        side_layout.addWidget(self._minimap, alignment=Qt.AlignmentFlag.AlignTop)
+        side_layout.addWidget(self._adjust_panel)
+        side_layout.addStretch(1)
+        image_row.addWidget(self._side_column, alignment=Qt.AlignmentFlag.AlignTop)
 
         view_layout.addWidget(self._chunk_label)
         view_layout.addLayout(image_row, stretch=1)
@@ -450,6 +469,52 @@ class MainWindow(QMainWindow):
         layout.addLayout(nav_row)
         layout.addLayout(point_row)
         self.setCentralWidget(central)
+
+    def _build_adjust_panel(self) -> QWidget:
+        """Color and contrast controls for the tile image, placed under the minimap."""
+        panel = QWidget()
+        panel.setFixedWidth(MINIMAP_SIDE)
+        panel.setVisible(False)
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(0, 8, 0, 0)
+        layout.setSpacing(4)
+
+        self._color_readout = QLabel("0")
+        self._color_readout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        color_ends = QHBoxLayout()
+        color_ends.setContentsMargins(0, 0, 0, 0)
+        color_ends.addWidget(QLabel("Blue"))
+        color_ends.addStretch(1)
+        color_ends.addWidget(QLabel("Brown"))
+        self._color_slider = QSlider(Qt.Orientation.Horizontal)
+        self._color_slider.setRange(-100, 100)
+        self._color_slider.setValue(0)
+        self._color_slider.setTickPosition(QSlider.TickPosition.TicksBelow)
+        self._color_slider.setTickInterval(100)
+        self._color_slider.setToolTip(
+            "The middle leaves both colors. Brown filters out blue, and blue filters out brown."
+        )
+
+        self._contrast_label = QLabel("Contrast 100%")
+        self._contrast_slider = QSlider(Qt.Orientation.Horizontal)
+        self._contrast_slider.setRange(0, 200)
+        self._contrast_slider.setValue(100)
+        self._contrast_slider.setTickPosition(QSlider.TickPosition.TicksBelow)
+        self._contrast_slider.setTickInterval(100)
+        self._contrast_slider.setToolTip("Contrast of the main image. The middle leaves it unchanged.")
+
+        layout.addWidget(self._color_readout)
+        layout.addLayout(color_ends)
+        layout.addWidget(self._color_slider)
+        layout.addWidget(self._contrast_label)
+        layout.addWidget(self._contrast_slider)
+
+        self._color_slider.valueChanged.connect(self._on_adjust_changed)
+        self._contrast_slider.valueChanged.connect(self._on_adjust_changed)
+        self._adjust_timer = QTimer(self)
+        self._adjust_timer.setSingleShot(True)
+        self._adjust_timer.timeout.connect(self._apply_pending_adjust)
+        return panel
 
     def closeEvent(self, event) -> None:
         self._close_czi()
@@ -734,26 +799,70 @@ class MainWindow(QMainWindow):
             return
         if self._mode != "tiles" or not self._chunks or self._output_dir is None or self._clicks is None:
             return
-        hit = self._hit_chunk(composite_x, composite_y)
-        if hit is None:
-            return
-        chunk, local_x, local_y = hit
-        index = index_of_click_at(
-            self._clicks,
-            chunk["index"],
-            chunk["division"],
-            local_x,
-            local_y,
-            CLICK_RADIUS,
+        index = self._index_of_dot_near(
+            composite_x,
+            composite_y,
+            self._dot_remove_radius(),
         )
         if index is None:
             return
+        chunk_index = int(self._clicks["clicks"][index]["chunk_index"])
         del self._clicks["clicks"][index]
         save_clicks(clicks_path(self._output_dir), self._clicks)
         self._view.set_dots(self._block_dot_points())
         self._refresh_click_count()
-        self._reconcile_saved_progress(chunk["index"])
+        self._reconcile_saved_progress(chunk_index)
         self._refresh_minimap()
+
+    def _dot_remove_radius(self) -> float:
+        """Removal reach in image pixels.
+
+        The target stays about ``REMOVE_SCREEN_RADIUS`` pixels on screen, and
+        never shrinks inside the drawn dot.
+        """
+        return max(float(CLICK_RADIUS), self._view.image_length(REMOVE_SCREEN_RADIUS))
+
+    def _index_of_dot_near(self, composite_x: float, composite_y: float, radius: float) -> int | None:
+        """Nearest saved click within ``radius`` of a composite point, or None.
+
+        Dots on every pasted chunk are eligible, so a click near a tile edge
+        can still reach a dot on the neighbor. Equal distances keep the later click.
+        """
+        if self._clicks is None or self._block_origin is None:
+            return None
+        point_x = float(composite_x)
+        point_y = float(composite_y)
+        reach = float(radius)
+        if (
+            not math.isfinite(point_x)
+            or not math.isfinite(point_y)
+            or not math.isfinite(reach)
+            or reach < 0
+        ):
+            return None
+        origin_x, origin_y = self._block_origin
+        pasted = {
+            (int(chunk["index"]), chunk["division"]): chunk for chunk in self._pasted_chunks
+        }
+        best_index = None
+        best_rank = None
+        reach_squared = reach * reach
+        for index, click in enumerate(self._clicks["clicks"]):
+            chunk = pasted.get((int(click.get("chunk_index", -1)), click.get("division")))
+            if chunk is None:
+                continue
+            center_x = int(chunk["roi"]["x"]) - origin_x + float(click["chunk_x"]) + 0.5
+            center_y = int(chunk["roi"]["y"]) - origin_y + float(click["chunk_y"]) + 0.5
+            dx = point_x - center_x
+            dy = point_y - center_y
+            distance = dx * dx + dy * dy
+            if distance > reach_squared:
+                continue
+            rank = (distance, -index)
+            if best_rank is None or rank < best_rank:
+                best_rank = rank
+                best_index = index
+        return best_index
 
     def _clear_tile_points(self) -> None:
         if self._mode != "tiles" or not self._chunks or self._output_dir is None or self._clicks is None:
@@ -926,12 +1035,15 @@ class MainWindow(QMainWindow):
         self._overview_size = (int(display.shape[1]), int(display.shape[0]))
         self._pasted_chunks = []
         self._block_origin = None
+        self._tile_display = None
+        self._adjust_timer.stop()
         self._mode = "overview"
         self._view.show_array(display)
         self._chunk_label.setText(self._overview_label())
         self._set_navigation_enabled(False)
         self._set_point_actions_enabled(False)
         self._hide_minimap()
+        self._adjust_panel.setVisible(False)
         self._refresh_region_overlay()
 
     def _refresh_region_overlay(self) -> None:
@@ -1012,18 +1124,57 @@ class MainWindow(QMainWindow):
                 points.append(self._composite_pixel(chunk, click["chunk_x"], click["chunk_y"]))
         return points
 
+    def _sync_adjust_controls(self) -> None:
+        value = self._color_slider.value()
+        if value > 0:
+            self._color_readout.setText(f"Brown {value}")
+        elif value < 0:
+            self._color_readout.setText(f"Blue {-value}")
+        else:
+            self._color_readout.setText("0")
+        self._contrast_label.setText(f"Contrast {self._contrast_slider.value()}%")
+
+    def _on_adjust_changed(self) -> None:
+        """Schedule a tile redraw. Overview and minimap stay as stored."""
+        self._sync_adjust_controls()
+        if self._mode != "tiles" or self._tile_display is None:
+            return
+        self._adjust_timer.start(ADJUST_DELAY_MS)
+
+    def _apply_pending_adjust(self) -> None:
+        if self._mode != "tiles" or self._tile_display is None:
+            return
+        self._present_adjusted_tile()
+
+    def _present_adjusted_tile(self) -> None:
+        """Show the cached tile with the current color and contrast settings."""
+        if self._tile_display is None:
+            return
+        self._view.show_array(
+            adjust_display(
+                self._tile_display,
+                color=self._color_slider.value() / 100,
+                contrast=self._contrast_slider.value() / 100,
+            )
+        )
+        self._view.set_dots(self._block_dot_points())
+
     def _show_block(self, members: list[dict], pasted: dict) -> None:
         """Show one stitched block. ``_chunk_index`` becomes the block anchor."""
+        self._adjust_timer.stop()
         if not members or self._czidoc is None:
             self._view.clear_image()
             self._position.setText("")
             self._chunk_label.setText("")
             self._pasted_chunks = []
             self._block_origin = None
+            self._tile_display = None
+            self._adjust_timer.stop()
             self._set_navigation_enabled(False)
             self._set_point_actions_enabled(False)
             self._return_button.setEnabled(False)
             self._hide_minimap()
+            self._adjust_panel.setVisible(False)
             return
 
         origin_x, origin_y, width, height = block_bounds(members)
@@ -1037,10 +1188,11 @@ class MainWindow(QMainWindow):
         max_column = max(int(item["column"]) for item in self._chunks)
         self._pasted_chunks = shown
         self._block_origin = (origin_x, origin_y)
-        self._view.show_array(display)
+        self._tile_display = display
         self._mode = "tiles"
         self._chunk_index = int(anchor["index"])
-        self._view.set_dots(self._block_dot_points())
+        self._present_adjusted_tile()
+        self._adjust_panel.setVisible(True)
         self._position.setText(
             f"Rows : {min(rows)}\u2013{max(rows)}/{max_row}    "
             f"Columns : {min(columns)}\u2013{max(columns)}/{max_column}"
@@ -1212,8 +1364,11 @@ class MainWindow(QMainWindow):
         self._region_points = []
         self._pasted_chunks = []
         self._block_origin = None
+        self._tile_display = None
+        self._adjust_timer.stop()
         self._view.clear_image()
         self._hide_minimap()
+        self._adjust_panel.setVisible(False)
         self._chunk_label.setText("")
         self._position.setText("")
         self._set_navigation_enabled(False)
