@@ -1,5 +1,9 @@
 data/
 
+# Lightning training output
+runs/
+lightning_logs/
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[codz]

@@ -1,0 +1,40 @@
+# Train the macrophage counter:
+#   PYTHONPATH=src python -m nn.train configs/train.yaml
+
+seed: 42
+
+data:
+  results_dir: adipose_counting_results
+  data_dir: data
+  batch_size: 4
+  num_workers: 3  # 0 loads in the training process; 15 workers were killed on this 32 GB machine
+  val_fraction: 0.2
+  include_zeros: true
+  skip_background: false
+  division: stride
+  slides: null  # null uses every slide that has a CZI in data_dir
+
+model:
+  architecture: small_cnn
+  network:
+    width: 32
+  learning_rate: 0.001
+  weight_decay: 0.0
+  loss: mse  # mse or mae
+  optimizer: adam
+
+trainer:
+  max_epochs: 10
+  accelerator: auto
+  devices: 1
+  precision: "32-true"
+  float32_matmul_precision: high  # highest, high (TF32 tensor cores), or medium
+  log_every_n_steps: 10
+  gradient_clip_val: null  # null disables clipping
+  default_root_dir: runs/macrophage_count
+  enable_progress_bar: true
+  enable_checkpointing: true
+  deterministic: false
+  logger: true
+  limit_train_batches: null  # null uses every batch; an integer caps the count
+  limit_val_batches: null

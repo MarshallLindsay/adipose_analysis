@@ -7,3 +7,6 @@ pandas
 tqdm
 pytest
 PySide6
+lightning
+tensorboard
+PyYAML
