@@ -21,7 +21,7 @@ ENV PYTHONPATH=/app/src \
     MPLBACKEND=Agg
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends libgomp1 libssl3 libstdc++6 zlib1g \
+    && apt-get install -y --no-install-recommends git libgomp1 libssl3 libstdc++6 zlib1g \
     && rm -rf /var/lib/apt/lists/*
 
 ARG TORCH_INDEX_URL=https://download.pytorch.org/whl/cpu
