@@ -1,0 +1,58 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: rclone-copy
+spec:
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: rclone-copy
+          image: rclone/rclone
+          workingDir: /develop/data
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: RCLONE_CONFIG_NAUTILUS_TYPE
+              value: s3
+            - name: RCLONE_CONFIG_NAUTILUS_ENDPOINT
+              valueFrom:
+                secretKeyRef:
+                  name: marshall-rclone-nautilus
+                  key: RCLONE_CONFIG_NAUTILUS_ENDPOINT
+            - name: RCLONE_CONFIG_NAUTILUS_PROVIDER
+              value: Ceph
+            - name: RCLONE_CONFIG_NAUTILUS_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: marshall-rclone-nautilus
+                  key: RCLONE_CONFIG_NAUTILUS_ACCESS_KEY_ID
+            - name: RCLONE_CONFIG_NAUTILUS_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: marshall-rclone-nautilus
+                  key: RCLONE_CONFIG_NAUTILUS_SECRET_ACCESS_KEY
+          command:
+            - rclone
+            - copy
+            - nautilus:adipose/results
+            - /develop/results
+            - --transfers=4
+            - --multi-thread-streams=0
+            - --timeout=30s
+            - --stats=30s
+            - --stats-one-line
+            - --log-level=INFO
+          resources:
+            limits:
+              memory: 8Gi
+              cpu: 4
+            requests:
+              memory: 8Gi
+              cpu: 4
+          volumeMounts:
+            - name: results
+              mountPath: /develop/results
+      volumes:
+        - name: results
+          persistentVolumeClaim:
+            claimName: adipose-counting-results

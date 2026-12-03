@@ -1,0 +1,8 @@
+**
+!Dockerfile
+!src/
+!src/**
+!configs/
+!configs/**
+**/__pycache__/
+**/*.py[cod]

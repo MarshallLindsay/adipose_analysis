@@ -1,0 +1,42 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: test-pod
+spec:
+  containers:
+    - name: mypod
+      image: marshalllindsay1050/adipose_analysis:v2
+      command: ['sh', '-c', 'sleep infinity']
+      env:
+        - name: PYTHONPATH
+          value: /app/code/src
+      resources:
+        limits:
+          memory: 100Mi
+          cpu: 100m
+        requests:
+          memory: 100Mi
+          cpu: 100m
+      volumeMounts:
+        - name: data
+          mountPath: /app/data
+          readOnly: true
+        - name: counting-results
+          mountPath: /app/counting_results
+        - name: training-results
+          mountPath: /app/training_results
+        - name: code
+          mountPath: /app/code
+  volumes:
+    - name: data
+      persistentVolumeClaim:
+        claimName: adipose-data
+    - name: counting-results
+      persistentVolumeClaim:
+        claimName: adipose-counting-results
+    - name: training-results
+      persistentVolumeClaim:
+        claimName: adipose-training-results
+    - name: code
+      persistentVolumeClaim:
+        claimName: adipose-code

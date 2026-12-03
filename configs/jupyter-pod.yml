@@ -1,0 +1,59 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: adipose-jupyter
+spec:
+  restartPolicy: Never
+  activeDeadlineSeconds: 21600
+  containers:
+    - name: jupyter
+      image: marshalllindsay1050/adipose_analysis:v2
+      workingDir: /app
+      command:
+        - /bin/sh
+        - -ec
+        - |
+          umask 077
+          python -c 'import secrets; from pathlib import Path; Path("/tmp/jupyter-token").write_text(secrets.token_urlsafe(32))'
+          export JUPYTER_TOKEN_FILE=/tmp/jupyter-token
+          python -m venv --system-site-packages /tmp/jupyter-venv
+          /tmp/jupyter-venv/bin/python -m pip install --no-cache-dir 'jupyterlab>=4,<5'
+          exec /tmp/jupyter-venv/bin/python -m jupyterlab \
+            --allow-root --no-browser --ip=127.0.0.1 --port=8888 \
+            --ServerApp.port_retries=0 --ServerApp.root_dir=/app \
+            --ServerApp.log_level=30
+      ports:
+        - name: jupyter
+          containerPort: 8888
+      readinessProbe:
+        exec:
+          command:
+            - python
+            - -c
+            - import socket; socket.create_connection(('127.0.0.1', 8888), timeout=1).close()
+      resources:
+        requests:
+          cpu: "1"
+          memory: 2Gi
+        limits:
+          cpu: "1"
+          memory: 2Gi
+      volumeMounts:
+        - name: data
+          mountPath: /app/data
+          readOnly: true
+        - name: counting-results
+          mountPath: /app/adipose_counting_results
+          readOnly: true
+        - name: runs
+          mountPath: /app/runs
+  volumes:
+    - name: data
+      persistentVolumeClaim:
+        claimName: adipose-data
+    - name: counting-results
+      persistentVolumeClaim:
+        claimName: adipose-counting-results
+    - name: runs
+      persistentVolumeClaim:
+        claimName: adipose-training-results

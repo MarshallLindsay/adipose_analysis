@@ -2,6 +2,60 @@
 
 Analysis of adipose microscopy images (CZI). Source code lives in `src/`.
 
+## Linux container
+
+The Docker image runs headless analysis and model training. It builds the
+ZEISS `pylibCZIrw` native extension from the same revision and submodules as
+the Windows build. The Linux build uses GCC and CMake. Desktop Qt, Jupyter,
+and test tools are outside the container's runtime dependencies.
+
+```bash
+docker build -t adipose-analysis .
+mkdir -p runs
+docker run --rm --shm-size=1g \
+  --mount "type=bind,src=$PWD/data,dst=/app/data,readonly" \
+  --mount "type=bind,src=$PWD/adipose_counting_results,dst=/app/adipose_counting_results,readonly" \
+  --mount "type=bind,src=$PWD/runs,dst=/app/runs" \
+  adipose-analysis
+```
+
+The default build uses CPU PyTorch. For GPU training, set the
+`TORCH_INDEX_URL` build argument to a PyTorch CUDA wheel index compatible with
+the host driver, then run with `--gpus all`. Mount a custom training YAML and
+pass `python -m nn.train /path/to/config.yaml` after the image name to override
+the default configuration. Slides, annotations, and run outputs are mounted at
+runtime and stay outside the image.
+
+## JupyterLab on Nautilus
+
+From the project root, with `kubectl` configured for Nautilus, create the pod
+and wait for JupyterLab to finish installing in the adipose `v1` image. If the
+pod already exists, start with the `wait` command.
+
+```bash
+kubectl --context nautilus -n gpn-mizzou-muem create -f configs/jupyter-pod.yml
+kubectl --context nautilus -n gpn-mizzou-muem wait \
+  --for=condition=Ready pod/adipose-jupyter --timeout=5m
+```
+
+Start the port forward and leave it running in that terminal while you work.
+
+```bash
+kubectl --context nautilus -n gpn-mizzou-muem port-forward \
+  --address 127.0.0.1 pod/adipose-jupyter 8888:8888
+```
+
+In a second terminal, retrieve the login token. Paste it into the
+[local JupyterLab login page](http://127.0.0.1:8888/lab).
+
+```bash
+kubectl --context nautilus -n gpn-mizzou-muem exec adipose-jupyter -- cat /tmp/jupyter-token
+```
+
+Slides and counting results are mounted read-only at `/app/data` and
+`/app/adipose_counting_results`. Save notebooks and outputs under `/app/runs`
+to keep them after the pod's six-hour lifetime.
+
 ## Build for Windows
 
 Build on Windows using PowerShell, from a native Windows checkout of this
